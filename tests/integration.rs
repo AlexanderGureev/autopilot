@@ -674,15 +674,20 @@ fn agents(dir: &Sandbox) {
     let project = r#"version=2
 [execution]
 maxParallel=2
+[agents.codex]
+executor="codex"
+args=["--sandbox", "read-only", "--extra", "", "two words", "--extra", "$HOME $(echo *) ' \" ; \\"]
+[agents.claude]
+executor="claude"
+args=["--extra", "claude only"]
 [operations."a@1"]
 kind="agent"
-executor="codex"
+agent="codex"
 model='literal/$name'
-args=["--sandbox", "read-only", "--extra", "", "two words", "--extra", "$HOME $(echo *) ' \" ; \\"]
 instruction="ask"
 [operations."b@1"]
 kind="agent"
-executor="claude"
+agent="claude"
 effort='future-level'
 skill="ask"
 outputs.file={type='string',format='artifact'}
@@ -699,7 +704,6 @@ effort='hi"gh\tail'
 id="two"
 uses="b@1"
 model='other;model'
-args=["--extra", "claude only"]
 "#,
     );
 
@@ -919,9 +923,9 @@ print encode_json($_),"\n" for
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>()
     };
-    let run = |name: &str, executor: &str, fields: &str, code| {
+    let run = |name: &str, executor: &str, agent: &str, fields: &str, code| {
         dir.write("autopilot.toml", &format!(
-            "version=2\n[operations.'a@1']\nkind='agent'\nexecutor='{executor}'\ninstruction='ask'"
+            "version=2\n[agents.worker]\nexecutor='{executor}'\n{agent}\n[operations.'a@1']\nkind='agent'\nagent='worker'\ninstruction='ask'"
         ));
         dir.write(
             &format!("workflows/{name}.toml"),
@@ -930,8 +934,8 @@ print encode_json($_),"\n" for
         dir.cli(&["run", "--workflow", name], code)
     };
 
-    run("plain", "codex", "", 0);
-    let ask = run("ask", "codex", "model='resume'", 3);
+    run("plain", "codex", "", "", 0);
+    let ask = run("ask", "codex", "", "model='resume'", 3);
     let calls = starts();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0][1], "--skip-git-repo-check");
@@ -959,13 +963,13 @@ print encode_json($_),"\n" for
     };
     refused(&resumed, "ask", "codex", "SESSION_ID");
     refused(
-        &run("config", "codex", "effort='high'", 1),
+        &run("config", "codex", "", "effort='high'", 1),
         "config",
         "codex",
         "-c",
     );
     refused(
-        &run("level", "claude", "effort='high'", 1),
+        &run("level", "claude", "", "effort='high'", 1),
         "level",
         "claude",
         "--effort",
@@ -975,7 +979,8 @@ print encode_json($_),"\n" for
     let rejected = run(
         "reject",
         "codex",
-        "effort='future-level'\nargs=['--unsupported']",
+        "args=['--unsupported']",
+        "effort='future-level'",
         1,
     );
     let reason = &rejected["data"]["state"]["nodes"]["reject"]["reason"];
@@ -997,6 +1002,7 @@ print encode_json($_),"\n" for
         let bad = run(
             node,
             "codex",
+            "",
             "retry={limit=1,delay='1s',on=['invalidResponse']}",
             1,
         );
@@ -1042,21 +1048,25 @@ fn agy(dir: &Sandbox) {
         r#"version=2
 [execution]
 maxParallel=4
+[agents.agy]
+executor="agy"
+[agents.reviewer]
+executor="agy"
+args=["--settings", '{"workspace":{"profile":"report data"}}', "--custom-flag"]
 [operations."ask@1"]
 kind="agent"
-executor="agy"
+agent="reviewer"
 model='literal/$name'
-args=["--settings", '{"workspace":{"profile":"report data"}}', "--custom-flag"]
 instruction="hidden-assignment"
 inputs.topic={type="string"}
 outputs.text={type="string",description="hidden-description"}
 [operations."plain@1"]
 kind="agent"
-executor="agy"
+agent="agy"
 skill="explain"
 [operations."seq@1"]
 kind="agent"
-executor="agy"
+agent="agy"
 instruction="nested"
 outputs.seq={type="array"}
 [operations."next@1"]
@@ -1343,18 +1353,22 @@ maxParallel=4
 retry={limit=1,on=['unstarted']}
 [resources]
 slot=1
+[agents.opencode2]
+executor="opencode2"
+[agents.reviewer]
+executor="opencode2"
+args=["--extra","run only"]
 [operations."ask@1"]
 kind="agent"
-executor="opencode2"
+agent="reviewer"
 model="acme/review"
 effort="medium"
-args=["--extra","run only"]
 instruction="review"
 inputs.topic={type="string"}
 outputs.text={type="string"}
 [operations."plain@1"]
 kind="agent"
-executor="opencode2"
+agent="opencode2"
 skill="review"
 "#,
     );
@@ -2703,9 +2717,11 @@ print '{"type":"result","session_id":"shared","structured_output":{"status":"com
     dir.write(
         "autopilot.toml",
         r#"version=2
+[agents.claude]
+executor="claude"
 [operations."provider@1"]
 kind="agent"
-executor="claude"
+agent="claude"
 instruction="go"
 outputs.accepted={type="boolean"}
 [operations."other@1"]
@@ -3082,7 +3098,7 @@ if ($codex) {
         dir.write(
             "autopilot.toml",
             &format!(
-                "{project}\n[operations.'packet@1']\nkind='agent'\nexecutor='{provider}'\ninstruction='read'\noutputs.obj={{type='object'}}"
+                "{project}\n[agents.worker]\nexecutor='{provider}'\n[operations.'packet@1']\nkind='agent'\nagent='worker'\ninstruction='read'\noutputs.obj={{type='object'}}"
             ),
         );
         dir.start(&["run", "--workflow", "packet"]).wait(0);
@@ -3095,7 +3111,7 @@ if ($codex) {
     dir.write(
         "autopilot.toml",
         &format!(
-            "{project}\n[operations.'cmd@1']\nkind='agent'\nexecutor='codex'\ninstruction='go'"
+            "{project}\n[agents.worker]\nexecutor='codex'\n[operations.'cmd@1']\nkind='agent'\nagent='worker'\ninstruction='go'"
         ),
     );
     dir.write(
@@ -3176,7 +3192,7 @@ if ($ARGV[0] eq "--help") {
     dir.write(
         "autopilot.toml",
         &format!(
-            "version=2\n[operations.'a@1']\nkind='agent'\nexecutor='{provider}'\ninstruction='ask'"
+            "version=2\n[agents.worker]\nexecutor='{provider}'\n[operations.'a@1']\nkind='agent'\nagent='worker'\ninstruction='ask'"
         ),
     );
     dir.write(

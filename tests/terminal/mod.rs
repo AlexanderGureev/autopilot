@@ -233,7 +233,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
 "#
         ),
     );
-    dir.write("autopilot.toml","version=2\n[execution]\nmaxParallel=2\n[operations.'agent@1']\nkind='agent'\nexecutor='codex'\ninstruction='review'");
+    dir.write("autopilot.toml","version=2\n[execution]\nmaxParallel=2\n[agents.codex]\nexecutor='codex'\n[operations.'agent@1']\nkind='agent'\nagent='codex'\ninstruction='review'");
     dir.write(
         "workflows/two.toml",
         "version=1\n[[nodes]]\nid='-left'\nuses='agent@1'\n[[nodes]]\nid='right'\nuses='agent@1'",

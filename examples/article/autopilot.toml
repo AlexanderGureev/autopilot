@@ -3,23 +3,29 @@ version = 2
 [execution]
 maxParallel = 2
 
+[agents.codex]
+executor = "codex"
+
+[agents.claude]
+executor = "claude"
+
 [operations."project.write@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Write the article under request.artifactDir and return its relative path in outputs.draft."
 outputs.draft = { type = "string", format = "artifact" }
 
 [operations."project.review@1"]
 kind = "agent"
 description = "Reviews the article and returns a verdict and issues"
-executor = "claude"
+agent = "claude"
 instruction = "Review the article. Return the verdict in outputs.accepted and the issues in message."
 inputs.subject = { type = "string", format = "artifact" }
 outputs.accepted = { type = "boolean" }
 
 [operations."project.facts@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Check the facts in the article. Return the verdict in outputs.accepted and the issues in message."
 inputs.subject = { type = "string", format = "artifact" }
 outputs.accepted = { type = "boolean" }
@@ -34,14 +40,14 @@ inputs.document = { type = "string", format = "artifact" }
 
 [operations."project.collect@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Collect material on the topic in inputs.topic and return it in outputs.notes."
 inputs.topic = { type = "string" }
 outputs.notes = { type = "string" }
 
 [operations."project.compose@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Write an article from the material in inputs.left and inputs.right. Save the draft under request.artifactDir and return its relative path in outputs.draft."
 inputs.left = { type = "string" }
 inputs.right = { type = "string" }
@@ -53,7 +59,7 @@ workflow = "submission"
 
 [operations."project.recheck@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Check the current article against every issue in inputs.issues. Return outputs.accepted and describe the remaining problems in message."
 inputs.subject = { type = "string", format = "artifact" }
 inputs.issues = { type = "array" }

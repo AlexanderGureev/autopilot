@@ -169,6 +169,7 @@ pub(crate) fn get(
     if let Some(suggest) = match topic {
         "workflow" => Some("workflows"),
         "operation" => Some("operations"),
+        "agent" => Some("agents"),
         _ => None,
     } {
         let fix = name.map_or_else(|| format!("ap get {suggest}"), |key| lookup(suggest, key));
@@ -628,6 +629,44 @@ fn kind(op: &Operation) -> &'static str {
     }
 }
 
+pub(crate) fn agents(
+    locale: &Locale,
+    project: &Project,
+    name: Option<&str>,
+    machine: bool,
+) -> Result<Value, Message> {
+    let card = |name: &str| {
+        let agent = &project.agents[name];
+        if machine {
+            let mut entry = json!(agent);
+            entry["name"] = json!(name);
+            entry
+        } else {
+            json!(super::plan::agent_details(
+                name,
+                &agent.executor,
+                &agent.settings
+            ))
+        }
+    };
+    if let Some(name) = name {
+        if !project.agents.contains_key(name) {
+            return Err(msg!(
+                "Unknown agent {name}. Available agents {agents}. See ap get agents",
+                name,
+                agents = format!("{:?}", project.agents.keys())
+            ));
+        }
+        return Ok(card(name));
+    }
+    if !machine && project.agents.is_empty() {
+        return Ok(json!(tr!(locale, "The catalogue is empty.")));
+    }
+    Ok(Value::Array(
+        project.agents.keys().map(|name| card(name)).collect(),
+    ))
+}
+
 fn operations(
     locale: &Locale,
     catalog: &Catalog,
@@ -739,10 +778,16 @@ fn operations(
             "The owner approves a particular version. subject keeps its original type."
         ));
     } else if let Operation::Agent {
-        executor, settings, ..
+        agent,
+        executor,
+        settings,
+        ..
     } = &def.operation
     {
-        entry["executor"] = json!(executor);
+        entry["agent"] = json!(agent);
+        if machine || agent != executor {
+            entry["executor"] = json!(executor);
+        }
         if let Some(model) = &settings.model {
             entry["model"] = json!(model);
         }
@@ -758,7 +803,7 @@ fn operations(
         }
         entry["permissions"] = json!(tr!(
             locale,
-            "The executor key chooses the adapter and the program. A separate session in the assigned working directory with the rights of the current user. An ordinary agent gets an instruction or a skill from the project."
+            "The agent selects a declaration in [agents]. Its executor chooses the adapter and program. A separate session in the assigned working directory with the rights of the current user. An ordinary agent gets an instruction or a skill from the project."
         ));
     } else if let Operation::Workflow { workflow } = &def.operation {
         entry["workflow"] = json!(workflow);

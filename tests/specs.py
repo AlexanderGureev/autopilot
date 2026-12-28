@@ -362,7 +362,7 @@ def series():
         (root / task.replace("010", key)).write_bytes(content.replace(b"010.", key.encode() + b".", 1))
     edit("autopilot.toml", 'workflow = "publish"', 'workflow = "implement"')
     with (root / "autopilot.toml").open("a") as f:
-        f.write('\n[implementation]\nexecutor="codex"\n')
+        f.write('\n[agents.codex]\nexecutor="codex"\n[implementation]\nagent="codex"\n')
     commit()
     read = ap("add", "012", "--workflow", "read", "--with-deps", "--dry-run")["data"]["plan"]
     assert [j["workflow"] for j in read["queue"]["jobs"]] == ["read"] * 3
@@ -489,8 +489,10 @@ def protect():
         (root / "spec/draft/010-example.md").write_bytes(b"\xff")
         with (root / "autopilot.toml").open("a") as f:
             f.write("""
-[implementation]
+[agents.codex]
 executor='codex'
+[implementation]
+agent='codex'
 [sources.other]
 adapter='files'
 directory='spec/actual'

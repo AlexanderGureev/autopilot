@@ -92,9 +92,9 @@ pub(crate) enum Command {
     /// Open the guide, command help or examples
     #[command(after_help = "ap get examples checks")]
     Get {
-        /// commands, a command name, examples, workflows or operations. Without a topic, the guide
+        /// commands, a command name, examples, agents, workflows or operations. Without a topic, the guide
         topic: Option<String>,
-        /// Only for the card of an example, a workflow or an operation (name@version) from the list
+        /// Only for the card of an example, an agent, a workflow or an operation (name@version) from the list
         name: Option<String>,
     },
 

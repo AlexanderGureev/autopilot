@@ -191,13 +191,23 @@ fn observed<T: serde::Serialize>(locale: &Locale, v: &Observed<T>) -> String {
     }
 }
 
+pub(super) fn agent_name(agent: &str, executor: &str) -> String {
+    if agent == executor {
+        agent.into()
+    } else {
+        format!("{agent} ({executor})")
+    }
+}
+
 fn executor(locale: &Locale, v: &Executor) -> String {
     match v {
         Executor::Git { .. } | Executor::Operation(Operation::Local) => "git".into(),
         Executor::Operation(Operation::Command { argv } | Operation::External { argv, .. }) => {
             command_line(argv)
         }
-        Executor::Operation(Operation::Agent { executor, .. }) => executor.clone(),
+        Executor::Operation(Operation::Agent {
+            agent, executor, ..
+        }) => agent_name(agent, executor),
         Executor::Operation(Operation::Workflow { workflow }) => workflow.clone(),
         Executor::Operation(Operation::Approval) => tr!(locale, "Owner"),
     }
@@ -493,7 +503,14 @@ fn activity(locale: &Locale, text: &mut String, data: &Summary) {
                 [
                     id.node_id.clone(),
                     id.attempt_id.clone(),
-                    a.executor.name().into(),
+                    match &a.executor {
+                        app::view::Executor::Git => "git".into(),
+                        app::view::Executor::Command { program }
+                        | app::view::Executor::External { program } => program.clone(),
+                        app::view::Executor::Agent { agent, executor } => {
+                            agent_name(agent, executor)
+                        }
+                    },
                     id.phase.map_or_else(|| "—".into(), |p| format!("{p:?}")),
                     id.state.clone(),
                 ]
@@ -986,7 +1003,7 @@ pub(super) fn proposal(locale: &Locale, p: &app::control::RetryProposal, id: &st
         locale,
         "Step {step} · {executor} · attempt {attempt}",
         step = &p.node_id,
-        executor = &p.executor,
+        executor = agent_name(&p.agent, &p.executor),
         attempt = &p.attempt_id
     );
     write!(text, "\n{step}\n{}", locale.text(&p.reason)).unwrap();
@@ -1437,15 +1454,21 @@ pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
         }
         PublicEvent::Full(e) => text.push_str(e.label()),
     }
-    for (action, id, limit, origin, policy) in r.actions() {
-        write!(text, "  {action} {id}").unwrap();
-        if let Some(policy) = policy {
+    for action in r.actions() {
+        write!(text, "  {} {}", action.kind, action.attempt_id).unwrap();
+        if let Some(Operation::Agent {
+            agent, executor, ..
+        }) = action.operation
+        {
+            write!(text, "  {}", agent_name(agent, executor)).unwrap();
+        }
+        if let Some(policy) = action.reuse {
             write!(text, "  reuse={}", serde_json::json!(policy)).unwrap();
         }
-        if let Some(ms) = limit {
+        if let Some(ms) = action.timeout_ms {
             write!(text, "  timeout={}", duration(locale, ms)).unwrap();
         }
-        if let Some(retry) = origin {
+        if let Some(retry) = action.retry {
             write!(text, "  retry={}", serde_json::to_string(retry).unwrap()).unwrap();
         }
     }

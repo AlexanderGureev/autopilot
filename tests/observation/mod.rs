@@ -409,19 +409,23 @@ pub(super) fn verdict(dir: &Sandbox) {
 kind="external"
 argv=["/usr/bin/perl","-MJSON::PP","-e",'local $/; my $q=decode_json(<STDIN>); print encode_json({status=>"completed",message=>"done",outputs=>{draft=>$q->{repair} ? "B" : "A"}})']
 outputs.draft={type="string"}
+[agents.codex]
+executor="codex"
+[agents.claude]
+executor="claude"
 [operations."check@1"]
 kind="agent"
-executor="codex"
+agent="codex"
 instruction="verify"
 inputs.subject={type="string"}
 outputs.accepted={type="boolean"}
 [operations."a@1"]
 kind="agent"
-executor="codex"
+agent="codex"
 instruction="ask"
 [operations."b@1"]
 kind="agent"
-executor="claude"
+agent="claude"
 skill="ask"
 "#);
     dir.write(

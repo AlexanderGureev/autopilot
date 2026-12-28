@@ -33,19 +33,49 @@ fn configured(slots: usize, limit: usize, retries: usize, author: &str) -> Resul
     report_plan(
         &PROJECT
             .replace(
+                "[operations.\"project.compose@1\"]\nkind = \"agent\"\nagent = \"codex\"",
+                r#"[agents.writer]
+executor = "codex"
+args = ["--writer"]
+[agents.left]
+executor = "codex"
+args = ["--left"]
+[operations."left@1"]
+kind = "agent"
+agent = "left"
+model = "research"
+effort = "medium"
+instruction = "Collect notes."
+inputs.topic = { type = "string" }
+outputs.notes = { type = "string" }
+[operations."project.compose@1"]
+kind = "agent"
+agent = "writer""#,
+            )
+            .replace(
                 "maxParallel = 2",
-                &format!("maxParallel = {slots}\nretry = {{ limit = {retries}{} }}", if retries == 0 { "" } else { ", on = ['unstarted']" }),
+                &format!(
+                    "maxParallel = {slots}\nretry = {{ limit = {retries}{} }}",
+                    if retries == 0 {
+                        ""
+                    } else {
+                        ", on = ['unstarted']"
+                    }
+                ),
             )
             .replace(
                 "[operations.\"project.collect@1\"]",
                 "[operations.\"project.collect@1\"]\nmodel='research'\neffort='medium'",
             ),
         REPORT
-            .replace("id = \"left\"", "id = \"left\"\neffort='high'\nargs=['--left']")
+            .replacen("project.collect@1", "left@1", 1)
+            .replace("id = \"left\"", "id = \"left\"\neffort='high'")
             .replace("id = \"right\"", "id = \"right\"\nmodel='other'"),
         SUBMISSION.replace(
             "maxRepairs = 1",
-            &format!("{author}\nmaxRepairs = {limit}\ntimeout=\"1s\"\nmodel='writer'\neffort='deep'\nargs=['--writer']"),
+            &format!(
+                "{author}\nmaxRepairs = {limit}\ntimeout=\"1s\"\nmodel='writer'\neffort='deep'"
+            ),
         ),
     )
 }
@@ -358,7 +388,7 @@ fn skipped_recheck() -> Result<(), Message> {
     let graph = graph.replace("after = [\"recheck\"]", "after=['notes']")
         + "\n[[nodes]]\nid='notes'\nuses='notes@1'\ncheck=true\ninputs.subject={from='right.notes'}\nafter=['recheck']";
     let project = PROJECT.replace("type = \"array\"", "type='array',minItems=1")
-        + "\n[operations.'notes@1']\nkind='agent'\nexecutor='codex'\ninstruction='Review notes'\ninputs.subject={type='string'}\noutputs.accepted={type='boolean'}";
+        + "\n[operations.'notes@1']\nkind='agent'\nagent='codex'\ninstruction='Review notes'\ninputs.subject={type='string'}\noutputs.accepted={type='boolean'}";
     let mut s = start_submission(report_plan(&project, graph, SUBMISSION.into())?)?;
     paired(&mut s, true, true)?;
     restart(&mut s)?;
@@ -831,7 +861,7 @@ inputs.question={value="Confirm receipt?"}
 fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), Message> {
     let project = EARLY_PROJECT.replace(
         "[operations.\"publish@1\"]\nkind = \"external\"\nargv = [\"/usr/bin/perl\", \"approval.pl\"]",
-        "[operations.'publish@1']\nkind='agent'\nexecutor='codex'\ninstruction='publish'",
+        "[agents.codex]\nexecutor='codex'\n[operations.'publish@1']\nkind='agent'\nagent='codex'\ninstruction='publish'",
     );
     let mut s = early_start(early_graph(&project, EARLY, Map::new())?, "A")?;
     decide(&mut s, "P", Answer::Approve)?;
@@ -1908,9 +1938,11 @@ fn assignments() -> Result<(), Message> {
     ] {
         let project = format!(
             r#"version=2
+[agents.codex]
+executor = "codex"
 [operations."work@1"]
 kind="agent"
-executor="codex"
+agent = "codex"
 {field}="{text}"
 "#
         );
@@ -2442,9 +2474,11 @@ maxParallel=3
 [notifications]
 channels=["desktop"]
 longRunningAfter="1h"
+[agents.codex]
+executor = "codex"
 [operations."test@1"]
 kind="agent"
-executor="codex"
+agent = "codex"
 instruction="test"
 "#;
     let graph = r#"version=1
@@ -3826,9 +3860,11 @@ timeout="1s"
 fn changed_path() -> Result<(), Message> {
     let catalog = Catalog::read(
         r#"version=2
+[agents.codex]
+executor = "codex"
 [operations."write@1"]
 kind="agent"
-executor="fixture"
+agent = "codex"
 instruction="editor"
 "#,
         &Map::from([(
@@ -3877,7 +3913,7 @@ instruction="editor"
     };
     runtime
         .programs
-        .insert("fixture".into(), "/original/model".into());
+        .insert("codex".into(), "/original/model".into());
     runtime.begin(&mut s)?;
     let original = "1:write:1";
     let inspect = |s: &Session, id: &str| -> Result<Value, Message> {
@@ -3898,7 +3934,7 @@ instruction="editor"
     };
     driver
         .programs
-        .insert("fixture".into(), "/replacement/model".into());
+        .insert("codex".into(), "/replacement/model".into());
     driver.receipts.insert(
         original.into(),
         Event::Reconciled {
@@ -4008,7 +4044,7 @@ fn delayed_retry() -> Result<(), Message> {
     use super::{Memory, Simulation};
     use crate::app::{AgentFact, ProgramStart, Status, Storage};
     let plan = |other: &str| -> Result<Plan, Message> {
-        Ok(Catalog::read("version=2\n[execution]\nretry={limit=2,on=['transient','unstarted'],delay='2s'}\n[resources]\nseat=1\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='work'\nargs=['--same']",
+        Ok(Catalog::read("version=2\n[execution]\nretry={limit=2,on=['transient','unstarted'],delay='2s'}\n[resources]\nseat=1\n[agents.claude]\nexecutor='claude'\nargs=['--same']\n[operations.'a@1']\nkind='agent'\nagent='claude'\ninstruction='work'",
             &Map::from([("work".into(),format!("version=1\n[[nodes]]\nid='a'\nuses='a@1'\nresources=['seat']\n{other}"))]))?.plan("/simulation".into(),"work",&[])?)
     };
     let apply = |s: &mut Session, time, event| -> Result<(), Message> {
@@ -5327,9 +5363,11 @@ inputs.records = { from = "read.text" }
 
     // 6. invalidResponse auto-retry on agent source retries ONLY invalid source responses, never binding errors.
     let agent_project = r#"version = 2
+[agents.codex]
+executor = "codex"
 [operations."search@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "list"
 outputs.documents = { type = "array", items = { type = "integer" } }
 [operations."read@1"]

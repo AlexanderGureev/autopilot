@@ -13,8 +13,11 @@ queueWorkspace = "git"
 verify = ["/bin/test", "-s", "index.html"]
 maxRepairs = 1
 
-[implementation]
+[agents.codex]
 executor = "codex"
+
+[implementation]
+agent = "codex"
 
 [operations."project.language@1"]
 kind = "external"

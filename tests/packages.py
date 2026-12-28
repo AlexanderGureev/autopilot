@@ -707,9 +707,59 @@ b = {{ git = "file://{r4}" }}
     print("Criterion 3 OK")
 
 
+def test_package_agents():
+    """Only a real sync exercises candidate validation and the published package snapshot."""
+    home = base / "agent-home"
+    home.mkdir()
+    env = make_env(home)
+    repo = init_repo(base / "agent-source")
+    proj = base / "agent-project"
+    (proj / "workflows").mkdir(parents=True)
+    config = """version = 2
+[agents.reviewer]
+executor = "codex"
+args = ["--project"]
+[operations."review@1"]
+kind = "agent"
+agent = "reviewer"
+instruction = "Review"
+"""
+    (proj / "autopilot.toml").write_text(config + f'[packages.team]\ngit = "file://{repo}"\n')
+    (proj / "workflows/both.toml").write_text("""version = 1
+[[nodes]]
+id = "local"
+uses = "review@1"
+[[nodes]]
+id = "imported"
+uses = "team.review@1"
+""")
+    source = repo / "autopilot.toml"
+    source.write_text(config.replace("--project", "--package"))
+    commit_all(repo, "Package reviewer")
+    ap(proj, env, "sync")
+    plan = ap(proj, env, "plan", "--workflow", "both")["data"]
+    for node, name, flag in [("local", "reviewer", "--project"), ("imported", "team.reviewer", "--package")]:
+        step = plan["nodes"][node]
+        definition = plan["definitions"][step["uses"]]
+        assert definition["agent"] == name and definition["executor"] == "codex"
+        assert step["args"] == definition["args"] == [flag]
+    assert [a["name"] for a in ap(proj, env, "get", "agents")["data"]] == ["reviewer"]
+
+    source.write_text(config.replace("[agents.reviewer]", "[agents.other]"))
+    commit_all(repo, "Unknown local agent")
+    message = ap(proj, env, "sync", code=2)["error"]["message"]
+    assert "team/autopilot.toml" in message and 'available ["other"]' in message, message
+    source.write_text('version=2\n[operations."review@1"]\nkind="agent"\nexecutor="codex"\ninstruction="Review"')
+    commit_all(repo, "Old syntax")
+    message = ap(proj, env, "sync", code=2)["error"]["message"]
+    assert "package team" in message and "updated version" in message and "executor" in message, message
+    assert ap(proj, env, "plan", "--workflow", "both")["data"] == plan
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp).resolve()
     (base / "git-home").mkdir()
     test_criterion_2()
     test_criterion_3()
+    test_package_agents()
     print("Git packages OK")

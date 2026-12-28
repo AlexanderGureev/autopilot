@@ -15,7 +15,7 @@ function workbench(root) {
   const tabs = [...root.querySelectorAll('.files button')]
 
   const builtins = {
-    'spec.author@1': { kind: 'agent', executor: 'codex', inputs: { spec: 'string' }, outputs: {} },
+    'spec.author@1': { kind: 'agent', agent: 'codex', inputs: { spec: 'string' }, outputs: {} },
     'git.snapshot@1': { kind: 'local', inputs: {}, outputs: { tree: 'string' } },
     'git.verify@1': { kind: 'local', inputs: { subject: 'string' }, outputs: { commit: 'string' } },
     'git.candidate@1': { kind: 'local', inputs: { source: 'string' }, outputs: { commit: 'string' } },
@@ -23,9 +23,9 @@ function workbench(root) {
   }
 
   const article = {
-    'project.write@1': { kind: 'agent', executor: 'codex', outputs: { draft: 'artifact' } },
-    'project.review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
-    'project.facts@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
+    'project.write@1': { kind: 'agent', agent: 'codex', outputs: { draft: 'artifact' } },
+    'project.review@1': { kind: 'agent', agent: 'claude', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
+    'project.facts@1': { kind: 'agent', agent: 'codex', inputs: { subject: 'artifact' }, outputs: { accepted: 'boolean' } },
     'project.approve@1': { kind: 'approval', inputs: { question: 'string', subject: 'artifact' }, outputs: { subject: 'artifact' } },
     'project.export@1': { kind: 'external', inputs: { document: 'artifact' } }
   }
@@ -94,10 +94,10 @@ inputs.document = { from = "approve.subject" }
       resources: { gpu: 1 },
       spec: '010',
       operations: {
-        'project.arch-review@1': { kind: 'agent', executor: 'codex', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
-        'project.perf-review@1': { kind: 'agent', executor: 'claude', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
-        'project.audit@1': { kind: 'agent', executor: 'codex', inputs: { commit: 'string' } },
-        'project.report@1': { kind: 'agent', executor: 'codex', inputs: { topic: 'string' } }
+        'project.arch-review@1': { kind: 'agent', agent: 'codex', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
+        'project.perf-review@1': { kind: 'agent', agent: 'claude', inputs: { subject: 'string' }, outputs: { accepted: 'boolean' } },
+        'project.audit@1': { kind: 'agent', agent: 'codex', inputs: { commit: 'string' } },
+        'project.report@1': { kind: 'agent', agent: 'codex', inputs: { topic: 'string' } }
       },
       critic: 'performance',
       note: tr('The loop allocates memory on every iteration.'),
@@ -760,7 +760,7 @@ commit = { from = "deliver.commit" }
   // ---------------------------------------------------------------- graph
 
   const kindLabel = op => ({
-    agent: op.executor,
+    agent: op.agent,
     approval: tr('you'),
     command: tr('command'),
     external: tr('program'),

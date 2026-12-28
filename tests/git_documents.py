@@ -133,8 +133,10 @@ adapter='specs'
 directory='spec/actual'
 workflow='implement'
 inputs.spec={from='path'}
-[implementation]
+[agents.codex]
 executor='codex'
+[implementation]
+agent='codex'
 [git]
 verify=['/usr/bin/true']
 """)

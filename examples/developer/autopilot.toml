@@ -19,8 +19,11 @@ inputs.spec = { from = "path" }
 verify = ["./bin/check"]
 maxRepairs = 1
 
-[implementation]
+[agents.codex]
 executor = "codex"
+
+[implementation]
+agent = "codex"
 
 [operations."describe@1"]
 kind = "external"

@@ -1,4 +1,4 @@
-use crate::contract::{AgentSettings, Git, Implementation, Integration, Milestone};
+use crate::contract::{AgentSettings, Git, Implementation, Integration, Milestone, ModelSettings};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -18,6 +18,8 @@ pub(crate) struct Project {
     pub sources: Map<Source>,
     #[serde(default, deserialize_with = "crate::contract::settings")]
     pub git: Option<Git>,
+    #[serde(default)]
+    pub agents: Map<Agent>,
     pub implementation: Option<Implementation>,
     pub integration: Option<Integration>,
     #[serde(default)]
@@ -28,6 +30,14 @@ pub(crate) struct Project {
     pub packages: Map<Package>,
     #[serde(default)]
     pub operations: Map<Declaration>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Agent {
+    pub executor: String,
+    #[serde(flatten, deserialize_with = "AgentSettings::read")]
+    pub settings: AgentSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -261,9 +271,9 @@ pub(crate) enum Declaration {
     #[schemars(extend("oneOf" = [{"required":["instruction"]},{"required":["skill"]}]))]
     Agent {
         description: Option<String>,
-        executor: String,
-        #[serde(flatten, deserialize_with = "AgentSettings::read")]
-        settings: AgentSettings,
+        agent: String,
+        #[serde(flatten, deserialize_with = "ModelSettings::read")]
+        settings: ModelSettings,
         instruction: Option<String>,
         skill: Option<String>,
         #[serde(default, deserialize_with = "schemas")]
@@ -328,8 +338,8 @@ pub(crate) struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreach: Option<Foreach>,
     pub id: String,
-    #[serde(flatten, deserialize_with = "AgentSettings::read")]
-    pub settings: AgentSettings,
+    #[serde(flatten, deserialize_with = "ModelSettings::read")]
+    pub settings: ModelSettings,
     #[schemars(regex(pattern = "^[1-9][0-9]*[smh]$"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
@@ -407,7 +417,136 @@ fn schemas<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Values, D::Error> {
         .collect()
 }
 
+// Show a pasteable replacement for one declaration. After the first change,
+// other operations with the same settings can reference the new agent.
+fn agent_replacement(
+    raw: &toml::Value,
+    op: &toml::Value,
+    executor: &toml::Value,
+) -> Result<String, String> {
+    let fields = ["executor", "model", "effort", "args"]
+        .into_iter()
+        .filter_map(|key| op.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect::<toml::Table>();
+    let agents = raw.get("agents").and_then(toml::Value::as_table);
+    if let Some((name, _)) = agents
+        .into_iter()
+        .flatten()
+        .find(|(name, value)| segment(name) && value.as_table() == Some(&fields))
+    {
+        return Ok(format!("agent = {name:?}"));
+    }
+
+    let base = executor.as_str().filter(|s| segment(s)).unwrap_or("worker");
+    let mut name = base.to_owned();
+    let mut suffix = 2;
+    while agents.is_some_and(|map| map.contains_key(&name)) {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+
+    let table = toml::to_string(&fields).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "agent = {name:?}\n\nAdd a section to autopilot.toml\n[agents.{name}]\n{}",
+        table.trim_end()
+    ))
+}
+
+const AGENT_ARGS: &str = "set args in the agent declaration. For a call with different permissions, define a separate agent and operation";
+
+fn removed(file: &str, location: &str, hint: &str) -> String {
+    if let Some((package, _)) = file
+        .strip_prefix("autopilot.vendor/")
+        .and_then(|s| s.split_once('/'))
+    {
+        format!("{file} {location}: package {package} needs an updated version with [agents]")
+    } else {
+        format!("{file} {location}: {hint}")
+    }
+}
+
+impl Workflow {
+    pub(super) fn read(
+        file: &str,
+        text: &str,
+        candidate: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
+        parse_with(file, text, |raw| {
+            for node in raw
+                .get("nodes")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if node.get("args").is_some() {
+                    let id = node
+                        .get("id")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or("nodes");
+                    let hint = if node
+                        .get("uses")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(&candidate)
+                    {
+                        "there are no per-candidate args. All candidates use the agent of the shared integration.resolve operation"
+                    } else {
+                        AGENT_ARGS
+                    };
+                    return Err(removed(file, &format!("{id}.args"), hint));
+                }
+            }
+
+            Ok(())
+        })
+    }
+}
+
+fn check_agent_fields(file: &str, raw: &toml::Value) -> Result<(), String> {
+    let operations = raw
+        .get("operations")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter(|(_, op)| op.get("kind").and_then(toml::Value::as_str) == Some("agent"))
+        .map(|(name, op)| (format!("operations.{name}"), op));
+    let author = raw
+        .get("implementation")
+        .map(|op| ("implementation".to_owned(), op));
+    for (location, op) in author.into_iter().chain(operations) {
+        if let Some(executor) = op.get("executor") {
+            let replacement = agent_replacement(raw, op, executor)
+                .map_err(|e| format!("{file} {location}.executor: {e}"))?;
+            let note = if op.get("args").is_some() {
+                format!("{AGENT_ARGS}. ")
+            } else {
+                String::new()
+            };
+            return Err(removed(
+                file,
+                &format!("{location}.executor"),
+                &format!("{note}Replace the executor and its settings with\n{replacement}"),
+            ));
+        }
+        if op.get("args").is_some() {
+            return Err(removed(file, &format!("{location}.args"), AGENT_ARGS));
+        }
+        // A tagged enum loses the field path on a type mismatch.
+        if op.get("agent").is_some_and(|value| !value.is_str()) {
+            return Err(format!("{file} {location}.agent: expected a string"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, String> {
+    parse_with(file, text, |_| Ok(()))
+}
+
+pub(super) fn parse_with<T: DeserializeOwned>(
+    file: &str,
+    text: &str,
+    prepare: impl FnOnce(&mut toml::Value) -> Result<(), String>,
+) -> Result<T, String> {
     // Numeric overflow can occur while constructing the TOML value, before
     // the typed project or workflow is available for field diagnostics.
     let document = toml::de::DeTable::parse(text)
@@ -433,8 +572,8 @@ pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, St
             .and_then(|i| ids.get(i))
             .map_or("", String::as_str)
     };
-    let raw: toml::Value = serde_path_to_error::deserialize(toml::de::Deserializer::from(document))
-        .map_err(|e| {
+    let mut raw: toml::Value =
+        serde_path_to_error::deserialize(toml::de::Deserializer::from(document)).map_err(|e| {
             let path = e.path().to_string();
             format!(
                 "{file} {} {path}: expected TOML: {}",
@@ -453,7 +592,11 @@ pub(crate) fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, St
         return Err(format!("{file} execution.maxRetries: {hint}"));
     }
 
+    prepare(&mut raw)?;
     check_json(&raw, file)?;
+    if file.ends_with("autopilot.toml") {
+        check_agent_fields(file, &raw)?;
+    }
 
     let data = serde_json::to_value(raw).map_err(|e| format!("{file}: {e}"))?;
 

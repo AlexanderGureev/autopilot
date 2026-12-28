@@ -1295,8 +1295,8 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
     replacement_history()?;
     let agents = Catalog::read(
         &PROJECT.replace(
-            "kind=\"external\"\nargv=[\"read\"]",
-            "kind='agent'\nexecutor='codex'\ninstruction='read'",
+            "[operations.'read@1']\nkind=\"external\"\nargv=[\"read\"]",
+            "[agents.codex]\nexecutor='codex'\n[operations.'read@1']\nkind='agent'\nagent='codex'\ninstruction='read'",
         ),
         &workflows(),
     )?;

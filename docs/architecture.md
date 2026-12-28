@@ -74,7 +74,7 @@ Use `from` to bind the input version and `after` to enforce order. An action adm
 
 ## The contract of an attempt
 
-The assignment records the executor, instruction, input versions, outputs and session. `admit.site` fixes the workspace and program. The runtime tracks start evidence, outcome and process termination separately.
+The compiler resolves agent names within their declaring project or package. Only the agent supplies the executor and its arguments. Operations and nodes can override model and effort independently. The assignment records the agent name, executor, settings, instruction, input versions, outputs and session. `admit.site` fixes the workspace and program. The runtime tracks start evidence, outcome and process termination separately.
 
 - **Processes.** `process/group.rs` owns pipes, limits and shutdown. If a provider needs a private server, the runtime tracks both the client and the guarded server group. Release requires both to stop. A pause leaves admitted work and timeouts running.
 - **Artifacts.** For direct runs, local jobs and dynamic Git groups, each attempt with file outputs gets a fresh `artifactDir`. Storage verifies SHA-256 before accepting copies. Each reader receives its own copy.

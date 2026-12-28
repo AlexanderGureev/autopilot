@@ -217,17 +217,7 @@ pub(crate) enum Executor {
     Git,
     Command { program: String },
     External { program: String },
-    Agent { executor: String },
-}
-
-impl Executor {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Git => "git",
-            Self::Command { program } | Self::External { program } => program,
-            Self::Agent { executor } => executor,
-        }
-    }
+    Agent { agent: String, executor: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1081,8 +1071,9 @@ impl Session {
                     Source::External(argv) => Executor::External {
                         program: argv[0].clone(),
                     },
-                    Source::Agent(name) => Executor::Agent {
-                        executor: name.into(),
+                    Source::Agent { agent, executor } => Executor::Agent {
+                        agent: agent.into(),
+                        executor: executor.into(),
                     },
                 };
                 Active {

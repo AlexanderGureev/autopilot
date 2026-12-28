@@ -17,6 +17,9 @@ maxRepairs = 1
 [integration]
 resolve = "resolve@1"
 
+[agents.claude]
+executor = "claude"
+
 [operations."channels.author@1"]
 kind = "external"
 description = "Add the requested notification channel to channels.json and add its regression test"
@@ -36,6 +39,6 @@ outputs.channels = { type = "string", minLength = 1 }
 
 [operations."resolve@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 description = "Local Claude simulator resolves the merge conflict in channels.json"
 instruction = "Read the conflict context in work (target, source, diagnostic) and channels.json in the integration worktree. Keep email and combine allowed channel additions without duplicates in the fixed order email, sms, push. Reject unknown content with an explanation. Do not commit or change the index or branch."

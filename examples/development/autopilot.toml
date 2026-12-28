@@ -15,47 +15,53 @@ prepare = ["npm", "ci"]
 verify = ["vp", "run", "verify"]
 maxRepairs = 2
 
-[implementation]
+[agents.codex]
 executor = "codex"
+
+[agents.claude]
+executor = "claude"
+
+[implementation]
+agent = "codex"
 
 [integration]
 resolve = "project.resolve@1"
 
 [operations."project.resolve@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Resolve the incompatibility in the integration tree. Leave protected decisions to the owner."
 
 [operations."project.arch-review@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Review the architecture and module boundaries without editing. Return outputs.accepted and the issues in message."
 inputs.subject = { type = "string" }
 outputs.accepted = { type = "boolean" }
 
 [operations."project.perf-review@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 instruction = "Review performance and memory use without editing. Return outputs.accepted and the issues in message."
 inputs.subject = { type = "string" }
 outputs.accepted = { type = "boolean" }
 
 [operations."project.audit@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Review the architecture of the given commit without editing. If something blocks you, return a question for the owner."
 inputs.commit = { type = "string" }
 
 [operations."project.range-review@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Review the changes from base to commit without editing. Pass critical issues to the owner."
 inputs.base = { type = "string" }
 inputs.commit = { type = "string" }
 
 [operations."project.report@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Write a report on the given topic without changing files."
 inputs.topic = { type = "string" }
 

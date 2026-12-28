@@ -358,7 +358,7 @@ impl Attempt<'_> {
         DiagnosticView::new(
             result.diagnostics,
             !self.transferred(),
-            !self.transferred() && !matches!(self.source, Source::Agent(_)),
+            !self.transferred() && !matches!(self.source, Source::Agent { .. }),
         )
     }
 }
@@ -708,7 +708,7 @@ impl Session {
             }
         };
         let session = match a.source {
-            Source::Agent(_) => match a.session(None) {
+            Source::Agent { .. } => match a.session(None) {
                 Some(id) => Known(id.into()),
                 None if a.active => Observed::Missing(pending.clone()),
                 None => unknown(msg!("The provider did not confirm it")),

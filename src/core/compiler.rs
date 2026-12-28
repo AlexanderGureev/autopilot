@@ -6,6 +6,7 @@ use super::source::{
     Binding, Declaration, Execution, NodeInput, Project, RetryConfig, Workflow, check_argv, parse,
     segment,
 };
+use crate::contract::ModelSettings;
 use crate::message::{Message, msg};
 
 #[derive(Debug)]
@@ -301,9 +302,22 @@ impl Project {
         Self::read_file("autopilot.toml", project)
     }
 
-    pub(crate) fn read_file(file: &str, project: &str) -> Result<Self, String> {
-        let project: Project = parse(file, project)?;
+    pub(crate) fn read_agents(text: &str) -> Result<Self, String> {
+        let file = "autopilot.toml";
+        let project = super::source::parse_with(file, text, |raw| {
+            if let Some(table) = raw.as_table_mut() {
+                table.remove("packages");
+            }
+            Ok(())
+        })?;
+        Self::validate(file, project)
+    }
 
+    fn read_file(file: &str, project: &str) -> Result<Self, String> {
+        Self::validate(file, parse(file, project)?)
+    }
+
+    fn validate(file: &str, project: Self) -> Result<Self, String> {
         if project.version != 2 || project.execution.max_parallel == 0 {
             return Err(format!(
                 "{file}: expected version 2 and positive maxParallel, got {} and {}",
@@ -331,17 +345,77 @@ impl Project {
 
         Ok(project)
     }
+
+    pub(crate) fn check_agents(
+        &self,
+        file: &str,
+        check: &impl Fn(&str, &AgentSettings) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (name, agent) in &self.agents {
+            if !segment(name) {
+                return Err(format!("{file} agents.{name}: expected agent name"));
+            }
+            if !segment(&agent.executor) {
+                return Err(format!(
+                    "{file} agents.{name}.executor: expected executor name"
+                ));
+            }
+            check(&agent.executor, &agent.settings)
+                .map_err(|e| format!("{file} agents.{name} {}: {e}", agent.executor))?;
+        }
+
+        let reference = |location: &str, name: &str, settings: &ModelSettings| {
+            let agent = self.agents.get(name).ok_or_else(|| {
+                format!(
+                    "{file} {location}.agent: unknown agent {name:?}, available {:?}",
+                    self.agents.keys()
+                )
+            })?;
+            check(&agent.executor, &AgentSettings::from(settings))
+                .map_err(|e| format!("{file} {location} {}: {e}", agent.executor))
+        };
+        if let Some(author) = &self.implementation {
+            reference("implementation", &author.agent, &author.settings)?;
+        }
+        for (key, op) in &self.operations {
+            if let Declaration::Agent {
+                agent, settings, ..
+            } = op
+            {
+                reference(&format!("operations.{key}"), agent, settings)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn agent_operation(
+        &self,
+        name: &str,
+        settings: &ModelSettings,
+        package: Option<&str>,
+        task: Task,
+    ) -> Operation {
+        let agent = &self.agents[name];
+        Operation::Agent {
+            agent: package.map_or_else(|| name.into(), |pkg| format!("{pkg}.{name}")),
+            executor: agent.executor.clone(),
+            settings: agent.settings.with(settings),
+            task,
+        }
+    }
 }
 
 impl Catalog {
     pub(crate) fn compile(
         sources: &Sources,
         capabilities: Map<Vec<RetryCause>>,
+        check_agent: impl Fn(&str, &AgentSettings) -> Result<(), String>,
         register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
         configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
         routes: fn(&mut Plan),
     ) -> Result<Self, ProjectError> {
         let mut project = Project::read(&sources.project)?;
+        project.check_agents("autopilot.toml", &check_agent)?;
 
         for (name, count) in &project.resources {
             if !segment(name) || *count == 0 {
@@ -388,7 +462,7 @@ impl Catalog {
                 return Err(format!("autopilot.toml: expected name@version, got {uses}").into());
             }
 
-            let def = definition(decl, None)
+            let def = definition(&catalog.config, decl, None)
                 .map_err(|e| format!("autopilot.toml operations.{uses}: {e}"))?;
 
             op_origins.insert(uses.clone(), "autopilot.toml".into());
@@ -411,7 +485,8 @@ impl Catalog {
             }
 
             let pkg_file = format!("autopilot.vendor/{pkg_name}/autopilot.toml");
-            let pkg_project = Project::read_file(&pkg_file, &pkg_src.project)?;
+            let mut pkg_project = Project::read_file(&pkg_file, &pkg_src.project)?;
+            pkg_project.check_agents(&pkg_file, &check_agent)?;
             if !pkg_project.packages.is_empty() {
                 return Err(format!(
                     "{pkg_file}: package {pkg_name} cannot declare its own [packages]"
@@ -422,7 +497,7 @@ impl Catalog {
             catalog.packages.insert(pkg_name.clone(), pkg_src.info());
             let mut local_ops = Map::new();
             let origin = format!("package {pkg_name} ({pkg_file})");
-            for (raw_uses, decl) in pkg_project.operations {
+            for (raw_uses, decl) in std::mem::take(&mut pkg_project.operations) {
                 let Some((name, version)) = raw_uses.split_once('@') else {
                     return Err(format!("{pkg_file}: expected name@version, got {raw_uses}").into());
                 };
@@ -430,7 +505,7 @@ impl Catalog {
                     return Err(format!("{pkg_file}: expected name@version, got {raw_uses}").into());
                 }
 
-                let def = definition(decl, Some(pkg_name))
+                let def = definition(&pkg_project, decl, Some(pkg_name))
                     .map_err(|e| format!("{pkg_file} operations.{raw_uses}: {e}"))?;
                 let qualified = format!("{pkg_name}.{raw_uses}");
                 if let Some(previous) = op_origins.insert(qualified.clone(), origin.clone()) {
@@ -447,7 +522,7 @@ impl Catalog {
             let mut workflows = Map::new();
             for (raw_wf, text) in &pkg_src.workflows {
                 let wf_file = format!("autopilot.vendor/{pkg_name}/workflows/{raw_wf}.toml");
-                let wf: Workflow = parse(&wf_file, text)?;
+                let wf = Workflow::read(&wf_file, text, |_| false)?;
                 if !segment(raw_wf) || wf.version != 1 {
                     return Err(format!(
                         "{wf_file}: expected workflow name and version 1, got {raw_wf}@{}",
@@ -504,7 +579,12 @@ impl Catalog {
 
         for (name, text) in &sources.workflows {
             let file = format!("workflows/{name}.toml");
-            let source: Workflow = parse(&file, text)?;
+            let source = Workflow::read(&file, text, |uses| {
+                catalog
+                    .definitions
+                    .get(uses)
+                    .is_some_and(|d| d.role == Some(Role::Candidate))
+            })?;
             if !segment(name) || source.version != 1 {
                 return Err(format!(
                     "{file}: expected workflow name and version 1, got {name}@{}",
@@ -597,7 +677,7 @@ impl Catalog {
             let name = name.clone();
             let (package, file, source) = pending.remove(&name).unwrap();
             let graph = catalog
-                .check(&file, package, source)
+                .check(&file, package, source, &check_agent)
                 .map_err(|error| match error {
                     ProjectError::Message(message) => {
                         ProjectError::Message(Message::joined(" ", [file.as_str().into(), message]))
@@ -624,6 +704,7 @@ impl Catalog {
         file: &str,
         package: Option<String>,
         source: Workflow,
+        check_agent: &impl Fn(&str, &AgentSettings) -> Result<(), String>,
     ) -> Result<Graph, ProjectError> {
         let unknown = |kind, node: &str, field: &str, received: &str, available| {
             ProjectError::Reference(Box::new(ReferenceError {
@@ -758,26 +839,17 @@ impl Catalog {
                 .role
                 .and_then(|role| role.agent(self.config.integration.as_ref()))
                 .map_or(&def.operation, |key| &self.definitions[key].operation);
-            if let Operation::Agent { settings, .. } = operation {
-                let AgentSettings {
-                    model,
-                    effort,
-                    args,
-                } = &node.settings;
-                agents.insert(
-                    id.clone(),
-                    AgentSettings {
-                        model: model.as_ref().or(settings.model.as_ref()).cloned(),
-                        effort: effort.as_ref().or(settings.effort.as_ref()).cloned(),
-                        args: args.as_ref().or(settings.args.as_ref()).cloned(),
-                    },
-                );
+            if let Operation::Agent {
+                executor, settings, ..
+            } = operation
+            {
+                check_agent(executor, &AgentSettings::from(&node.settings))
+                    .map_err(|e| format!("{id} {executor}: {e}"))?;
+                agents.insert(id.clone(), settings.with(&node.settings));
             } else if node.settings.model.is_some() {
                 return Err(format!("{id}.model requires an agent").into());
             } else if node.settings.effort.is_some() {
                 return Err(format!("{id}.effort requires an agent").into());
-            } else if node.settings.args.is_some() {
-                return Err(format!("{id}.args requires an agent").into());
             }
 
             if def.operation.is_program() {
@@ -1560,7 +1632,11 @@ fn owner(reference: &str) -> &str {
     reference.split_once('.').unwrap().0
 }
 
-fn definition(decl: Declaration, package: Option<&str>) -> Result<Definition, String> {
+fn definition(
+    project: &Project,
+    decl: Declaration,
+    package: Option<&str>,
+) -> Result<Definition, String> {
     let (description, operation, contract) = match decl {
         Declaration::Command { description, argv } => (
             description,
@@ -1598,7 +1674,7 @@ fn definition(decl: Declaration, package: Option<&str>) -> Result<Definition, St
         ),
         Declaration::Agent {
             description,
-            executor,
+            agent,
             settings,
             instruction,
             skill,
@@ -1611,17 +1687,9 @@ fn definition(decl: Declaration, package: Option<&str>) -> Result<Definition, St
                 _ => return Err("agent requires exactly one nonempty instruction or skill".into()),
             };
 
-            if !segment(&executor) {
-                return Err("expected executor name".into());
-            }
-
             (
                 description,
-                Operation::Agent {
-                    executor,
-                    settings,
-                    task,
-                },
+                project.agent_operation(&agent, &settings, package, task),
                 ports(inputs, outputs)?,
             )
         }

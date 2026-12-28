@@ -305,7 +305,8 @@ fn guide() {
         for key in [
             "data.files",
             "data.nodes",
-            "args = []",
+            "get agents",
+            "[agents.NAME]",
             "--settings",
             "get operations",
             "get workflows",
@@ -317,7 +318,7 @@ fn guide() {
         for line in guide
             .lines()
             .filter_map(|line| line.strip_prefix("  ap get "))
-            .filter(|arg| !arg.starts_with("operations") && !arg.starts_with("workflows"))
+            .filter(|arg| !matches!(*arg, "operations" | "workflows" | "agents"))
         {
             let mut args = vec!["get"];
             let (command, pipe) = line.split_once(" | ").unzip();
@@ -1434,12 +1435,12 @@ fn examples() {
 fn development_project() -> String {
     include_str!("../examples/development/autopilot.toml")
         .replace(
-            "[implementation]",
-            "[implementation]\nmodel='writer'\neffort='medium'\nargs=['--writer']",
+            "[implementation]\nagent = \"codex\"",
+            "[agents.writer]\nexecutor = \"codex\"\nargs=['--writer']\nmodel='writer'\n[implementation]\nagent='writer'\neffort='medium'",
         )
         .replace(
-            "[operations.\"project.resolve@1\"]",
-            "[operations.\"project.resolve@1\"]\nmodel='resolver'\neffort='deep'\nargs=['--resolve']",
+            "[operations.\"project.resolve@1\"]\nkind = \"agent\"\nagent = \"codex\"",
+            "[agents.resolver]\nexecutor = \"codex\"\nargs=['--resolve']\n[operations.'project.resolve@1']\nkind='agent'\nagent='resolver'\nmodel='resolver'\neffort='deep'",
         )
 }
 
@@ -1547,6 +1548,17 @@ fn schemas() {
     assert_eq!(schemas["version"], 2);
 
     let guide = include_str!("../docs/guide.md");
+    let toml_blocks = |guide: &'static str| {
+        guide
+            .split("```toml\n")
+            .skip(1)
+            .map(|block| block.split_once("\n```").unwrap().0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        toml_blocks(guide),
+        toml_blocks(include_str!("../docs/guide.ru.md"))
+    );
     let example = |heading: &str, name: &str| {
         let dir = Sandbox::new();
         let guide = guide.split_once(heading).unwrap().1;
@@ -1699,35 +1711,40 @@ fn settings(item: &serde_json::Value, model: Option<&str>, effort: Option<&str>)
 
 fn agent_settings() {
     let dir = Sandbox::new();
-    let mut project = "version=2\n".to_owned();
+    let mut project = r#"version=2
+[agents.claude]
+executor='claude'
+[agents.reviewer]
+executor='claude'
+model='gpt-5.4'
+effort='medium'
+args=['--first','value']
+[agents.second]
+executor='claude'
+args=['--new']
+[git]
+verify=['check']
+[implementation]
+agent='reviewer'
+effort='author'
+"#
+    .to_owned();
     let mut workflow = "version=1\n".to_owned();
-    for (op, defaults) in [
-        (
-            "both",
-            "model='gpt-5.4'\neffort='medium'\nargs=['--first','value']",
-        ),
-        ("bare", ""),
-        ("model", "model='MiXeD'"),
-        ("effort", "effort='Level'"),
+    for (op, agent, defaults) in [
+        ("both", "reviewer", ""),
+        ("other", "reviewer", "model='own'"),
+        ("bare", "claude", ""),
+        ("model", "claude", "model='MiXeD'"),
+        ("effort", "claude", "effort='Level'"),
     ] {
         project.push_str(&format!(
-            "[operations.'{op}@1']\nkind='agent'\nexecutor='claude'\nskill='ask'\n{defaults}\n"
+            "[operations.'{op}@1']\nkind='agent'\nagent='{agent}'\nskill='ask'\n{defaults}\n"
         ));
     }
     let calls = [
         ("both", "", Some("gpt-5.4"), Some("medium")),
-        (
-            "both",
-            "effort='high'\nargs=[]",
-            Some("gpt-5.4"),
-            Some("high"),
-        ),
-        (
-            "both",
-            "model='other'\nargs=['--new']",
-            Some("other"),
-            Some("medium"),
-        ),
+        ("both", "effort='high'", Some("gpt-5.4"), Some("high")),
+        ("both", "model='other'", Some("other"), Some("medium")),
         (
             "both",
             "model='other'\neffort='low'",
@@ -1741,6 +1758,9 @@ fn agent_settings() {
         ("model", "", Some("MiXeD"), None),
         ("effort", "", None, Some("Level")),
         ("effort", "model='New'", Some("New"), Some("Level")),
+        ("other", "", Some("own"), Some("medium")),
+        ("other", "model='node'", Some("node"), Some("medium")),
+        ("other", "effort='node'", Some("own"), Some("node")),
     ];
     for (i, (op, fields, ..)) in calls.iter().enumerate() {
         workflow.push_str(&format!("[[nodes]]\nid='n{i}'\nuses='{op}@1'\n{fields}\n"));
@@ -1754,18 +1774,39 @@ fn agent_settings() {
     let mut example = toml::from_str::<serde_json::Value>(&workflow).unwrap();
     let validator = jsonschema::validator_for(&schemas["workflow"]).unwrap();
     assert!(validator.is_valid(&example));
-    for bad in [json!(false), json!([1]), json!(["x\0y"]), json!(null)] {
-        example["nodes"][0]["args"] = bad;
-        assert!(!validator.is_valid(&example));
-    }
     example["nodes"][0]["args"] = json!([]);
-    assert!(validator.is_valid(&example));
+    assert!(!validator.is_valid(&example));
+    example["nodes"][0].as_object_mut().unwrap().remove("args");
     example["nodes"][0]["model"] = json!("A\u{2005}B");
     assert!(!validator.is_valid(&example));
+
+    let config = toml::from_str::<serde_json::Value>(&project).unwrap();
+    let validator = jsonschema::validator_for(&schemas["project"]).unwrap();
+    assert!(validator.is_valid(&config));
+    for bad in [json!(false), json!([1]), json!(["x\0y"]), json!(null)] {
+        let mut example = config.clone();
+        example["agents"]["reviewer"]["args"] = bad;
+        assert!(!validator.is_valid(&example));
+    }
+    for path in ["/implementation", "/operations/both@1"] {
+        for (field, value) in [("executor", json!("claude")), ("args", json!([]))] {
+            let mut example = config.clone();
+            example.pointer_mut(path).unwrap()[field] = value;
+            assert!(!validator.is_valid(&example), "{path}.{field}");
+        }
+    }
+    for op in ["spec.author@1", "prompt.author@1"] {
+        let author = dir.cli(&["get", "operations", op], 0);
+        assert_eq!(author["data"]["agent"], "reviewer");
+        settings(&author["data"], Some("gpt-5.4"), Some("author"));
+        assert_eq!(author["data"]["args"], json!(["--first", "value"]));
+    }
     for (i, (_, _, model, effort)) in calls.into_iter().enumerate() {
         settings(&plan["data"]["nodes"][format!("n{i}")], model, effort);
     }
     let defs = &plan["data"]["definitions"];
+    assert_eq!(defs["both@1"]["agent"], "reviewer");
+    assert_eq!(defs["both@1"]["executor"], "claude");
     settings(&defs["both@1"], Some("gpt-5.4"), Some("medium"));
     settings(&defs["bare@1"], None, None);
     assert_eq!(defs["both@1"]["args"], json!(["--first", "value"]));
@@ -1783,10 +1824,67 @@ fn agent_settings() {
     for (data, prefix) in [(&plan["data"], ""), (&outer["data"], "call/")] {
         let node = |id| &data["nodes"][format!("{prefix}n{id}")];
         assert_eq!(node(0)["args"], defs["both@1"]["args"]);
-        assert_eq!(node(1)["args"], json!([]));
-        assert_eq!(node(2)["args"], json!(["--new"]));
+        for id in [1, 2, 3] {
+            assert_eq!(node(id)["args"], defs["both@1"]["args"]);
+        }
         assert!(node(4).get("args").is_none());
     }
+
+    let changed = project
+        .replace("effort='medium'", "effort='shared'")
+        .replace("--first", "--changed");
+    dir.write(
+        "workflows/outer.toml",
+        r#"version=1
+inputs=["items"]
+[[nodes]]
+id="call"
+uses="each@1"
+foreach={from="input.items",as="topic"}
+effort="deep"
+"#,
+    );
+    let changed = format!(
+        "{changed}[operations.'each@1']\nkind='agent'\nagent='reviewer'\nmodel='list'\ninstruction='read'\ninputs.topic={{type='string'}}"
+    );
+    dir.write("autopilot.toml", &changed);
+    let nodes = &dir.cli(PLAN, 0)["data"]["nodes"];
+    for id in ["n0", "n11"] {
+        assert_eq!(nodes[id]["effort"], "shared");
+        assert_eq!(nodes[id]["args"], json!(["--changed", "value"]));
+    }
+    let repeated = dir.cli(
+        &[
+            "plan",
+            "--workflow",
+            "outer",
+            "--input",
+            r#"items=["a","b"]"#,
+        ],
+        0,
+    );
+    for id in ["call/0", "call/1"] {
+        let step = &repeated["data"]["nodes"][id];
+        settings(step, Some("list"), Some("deep"));
+        assert_eq!(step["args"], nodes["n0"]["args"]);
+    }
+
+    dir.write(
+        "autopilot.toml",
+        &changed.replace(
+            "agent='reviewer'\nskill='ask'\nmodel='own'",
+            "agent='second'\nskill='ask'\nmodel='own'",
+        ),
+    );
+    let switched = dir.cli(PLAN, 0);
+    assert_eq!(switched["data"]["nodes"]["n0"], nodes["n0"]);
+    let other = &switched["data"]["nodes"]["n11"];
+    settings(other, Some("own"), None);
+    assert_eq!(other["args"], json!(["--new"]));
+    assert_eq!(
+        switched["data"]["definitions"]["other@1"]["agent"],
+        "second"
+    );
 
     let args = json!([
         "-print-timeout",
@@ -1797,7 +1895,7 @@ fn agent_settings() {
         "</summary>&\n\t\u{1b}\u{7f}\u{202e}"
     ]);
     let project = format!(
-        "version=2\n[operations.'ask@1']\nkind='agent'\nexecutor='agy'\nskill='ask'\nargs={args}"
+        "version=2\n[agents.writer]\nexecutor='agy'\nargs={args}\n[operations.'ask@1']\nkind='agent'\nagent='writer'\nskill='ask'"
     )
     .replace('\u{7f}', "\\u007f");
     let graph = "version=1\n[[nodes]]\nid='ask'\nuses='ask@1'";
@@ -1805,11 +1903,20 @@ fn agent_settings() {
     dir.write("workflows/graph.toml", graph);
     dir.write("workflows/outer.toml", graph);
     let card = ["get", "operations", "ask@1"];
-    assert_eq!(dir.cli(&card, 0)["data"]["args"], args);
+    let operation = dir.cli(&card, 0);
+    assert_eq!(operation["data"]["args"], args);
+    assert_eq!(operation["data"]["agent"], "writer");
+    assert_eq!(operation["data"]["executor"], "agy");
+    let simulated = dir.cli(&["simulate", "--workflow", "graph"], 3);
+    let issued = &simulated["data"]["waitingFor"]["action"]["assignment"]["operation"];
+    assert_eq!(issued["agent"], "writer");
+    assert_eq!(issued["executor"], "agy");
+    assert_eq!(issued["args"], args);
     assert_eq!(dir.cli(PLAN, 0)["data"]["nodes"]["ask"]["args"], args);
     let graph_view = ["plan", "--workflow", "graph", "--graph"];
     for command in [&card[..], PLAN, &graph_view] {
         let text = dir.start(command).wait(0);
+        assert!(text.contains("writer") && text.contains("agy"), "{text}");
         let line = text
             .lines()
             .find(|line| line.contains("[\"-print-timeout"))
@@ -1824,7 +1931,10 @@ fn agent_settings() {
             assert!(text.contains("widen the agent's permissions"), "{text}");
         }
     }
-    dir.write("workflows/graph.toml", &format!("{graph}\nargs=[]"));
+    dir.write(
+        "autopilot.toml",
+        &project.replace(&args.to_string().replace('\u{7f}', "\\u007f"), "[]"),
+    );
     for command in [PLAN, &graph_view] {
         let text = dir.start(command).wait(0);
         assert!(
@@ -1856,7 +1966,7 @@ kind='approval'
     for op in ["codex", "agy", "opencode2", "claude", "cli", "external"] {
         if !matches!(op, "cli" | "external") {
             project.push_str(&format!(
-                "[operations.'{op}@1']\nkind='agent'\nexecutor='{op}'\ninstruction='ask'\n"
+                "[agents.{op}]\nexecutor='{op}'\n[operations.'{op}@1']\nkind='agent'\nagent='{op}'\ninstruction='ask'\n"
             ));
         }
         inner.push_str(&format!("[[nodes]]\nid='{op}'\nuses='{op}@1'\n"));
@@ -1949,14 +2059,147 @@ kind='approval'
     }
 }
 
+fn project_agents() {
+    let dir = Sandbox::new();
+    let list = ["get", "agents"];
+    let card = ["get", "agents", "reviewer"];
+    dir.write("autopilot.toml", "version=2");
+    assert_eq!(dir.cli(&list, 0)["data"], json!([]));
+    assert!(dir.start(&list).wait(0).contains("empty"));
+    dir.cli(&card, 2);
+
+    let project = r#"version=2
+[agents.claude]
+executor="claude"
+[agents.reviewer]
+executor="opencode2"
+model="sample"
+effort="low"
+args=["--extra","word pair"]
+[operations.'local@1']
+kind="command"
+argv=["/bin/echo","done"]"#;
+    let expected = json!({"name":"reviewer","executor":"opencode2","model":"sample","effort":"low","args":["--extra","word pair"]});
+    let check = || {
+        assert_eq!(
+            dir.cli(&list, 0)["data"],
+            json!([{"name":"claude","executor":"claude"},expected])
+        );
+        assert_eq!(dir.cli(&card, 0)["data"], expected);
+        for command in [&list[..], &card] {
+            let text = dir.start(command).wait(0);
+            for field in [
+                "reviewer",
+                "opencode2",
+                "sample",
+                "low",
+                r#"["--extra","word pair"]"#,
+            ] {
+                assert!(text.contains(field), "{text}");
+            }
+        }
+        assert_eq!(dir.start(&list).wait(0).matches("claude").count(), 1);
+    };
+    dir.write("autopilot.toml", project);
+    dir.write(
+        "workflows/graph.toml",
+        "version=1\n[[nodes]]\nid='local'\nuses='local@1'",
+    );
+    check();
+    let run = dir.cli(&["run", "--workflow", "graph"], 0);
+    assert_eq!(
+        run["data"]["plan"]["definitions"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!run["data"]["plan"].to_string().contains("reviewer"));
+
+    dir.write("workflows/graph.toml", "bad workflow");
+    let missing = format!("{project}\n[packages.missing]\ngit='file:///missing'");
+    dir.write("autopilot.toml", &missing);
+    check();
+    dir.write("autopilot.toml", &format!("{missing}\nrev='bad ref'"));
+    check();
+    assert!(
+        dir.cli(PLAN, 2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("packages.missing.rev")
+    );
+}
+
+fn agent_migration() {
+    let dir = Sandbox::new();
+    dir.write(
+        "workflows/graph.toml",
+        "version=1\n[[nodes]]\nid='ask'\nuses='one@1'",
+    );
+    let old = "executor='codex'\nmodel='m'\neffort='high'\nargs=['--sandbox','read-only']";
+    for (initial, name) in [
+        ("", "codex"),
+        (
+            "[agents.codex]\nexecutor='codex'\nargs=['--different']",
+            "codex-2",
+        ),
+    ] {
+        let mut project = format!("version=2\n{initial}\n[git]\nverify=['check']");
+        for op in ["one", "two"] {
+            project.push_str(&format!(
+                "\n[operations.'{op}@1']\nkind='agent'\nskill='ask'\n{old}"
+            ));
+        }
+        project.push_str(&format!("\n[implementation]\n{old}"));
+        for (index, location) in ["implementation", "one@1", "two@1"].iter().enumerate() {
+            dir.write("autopilot.toml", &project);
+            let error = dir.cli(PLAN, 2);
+            let message = error["error"]["message"].as_str().unwrap();
+            for field in ["autopilot.toml", location, "executor", "args"] {
+                assert!(message.contains(field), "{message}");
+            }
+            let reference = message
+                .lines()
+                .find(|line| line.starts_with("agent = "))
+                .unwrap();
+            assert_eq!(reference, format!("agent = {name:?}"));
+            let offset = project.find(location).unwrap();
+            let start = offset + project[offset..].find(old).unwrap();
+            project.replace_range(start..start + old.len(), reference);
+            if index == 0 {
+                let section = &message[message.find("[agents.codex").unwrap()..];
+                project.push_str(&format!("\n{section}"));
+            } else {
+                assert!(
+                    !message.lines().any(|line| line.starts_with("[agents.")),
+                    "{message}"
+                );
+            }
+        }
+        dir.write("autopilot.toml", &project);
+        let plan = dir.cli(PLAN, 0);
+        let step = &plan["data"]["nodes"]["ask"];
+        settings(step, Some("m"), Some("high"));
+        assert_eq!(step["args"], json!(["--sandbox", "read-only"]));
+        for op in ["one@1", "two@1", "spec.author@1"] {
+            assert_eq!(
+                dir.cli(&["get", "operations", op], 0)["data"]["agent"],
+                name
+            );
+        }
+    }
+}
+
 fn invalid_agent_settings() {
     let dir = Sandbox::new();
     let project = r#"version=2
 [git]
 verify=["verify"]
+[agents.worker]
+executor="codex"
 [operations."ask@1"]
 kind="agent"
-executor="codex"
+agent="worker"
 skill="ask"
 "#;
     let graph = "version=1\n[[nodes]]\nid='request'\nuses='ask@1'\nmodel='override'";
@@ -1976,13 +2219,124 @@ skill="ask"
             assert!(message.contains(part), "expected {part} in {message}");
         }
     };
+    let unused = |fields: &str| format!("{project}[agents.unused]\nexecutor='codex'\n{fields}");
     reject(
-        &format!("{project}args=false"),
+        &unused("args=false"),
         graph,
-        "ask@1",
+        "agents.unused",
         "args",
         "sequence",
     );
+    reject(
+        &unused("model='bad model'"),
+        graph,
+        "agents.unused",
+        "model",
+        "whitespace",
+    );
+    reject(
+        &unused("").replace("unused", "'0.bad'"),
+        graph,
+        "0.bad",
+        "agents",
+        "name",
+    );
+    reject(
+        &format!("{project}[agents.unused]\nexecutor='absent'"),
+        graph,
+        "agents.unused",
+        "executor",
+        "unknown",
+    );
+    reject(
+        &format!("{project}[agents.unused]\nmodel='test'"),
+        graph,
+        "agents.unused",
+        "executor",
+        "missing",
+    );
+    reject(
+        &unused("").replace("agent=\"worker\"", "agent='missing'"),
+        graph,
+        "ask@1",
+        "agent",
+        r#"["unused", "worker"]"#,
+    );
+    reject(
+        &format!("{project}[implementation]\nagent='no'"),
+        graph,
+        "implementation",
+        "agent",
+        "worker",
+    );
+    reject(
+        &project.replace("agent=\"worker\"", ""),
+        graph,
+        "ask@1",
+        "agent",
+        "missing",
+    );
+    for (config, place) in [
+        (format!("{project}args=[]"), "ask@1"),
+        (
+            format!("{project}[implementation]\nagent='worker'\nargs=[]"),
+            "implementation",
+        ),
+    ] {
+        reject(&config, graph, place, "args", "agent declaration");
+    }
+    reject(
+        &project.replace("agent=\"worker\"", "agent=1"),
+        graph,
+        "ask@1",
+        "agent",
+        "string",
+    );
+    for key in ["agent", "executor"] {
+        reject(
+            project,
+            &format!("{graph}\n{key}='worker'"),
+            "request",
+            key,
+            "unknown field",
+        );
+    }
+    // Without the Git module the project can use this name for an ordinary agent.
+    reject(
+        &project
+            .replace("[git]\nverify=[\"verify\"]", "")
+            .replace("ask@1", "git.candidate@1"),
+        &format!("{}\nargs=[]", graph.replace("ask@1", "git.candidate@1")),
+        "request",
+        "args",
+        "separate agent and operation",
+    );
+    for args in ["[]", "['--custom']"] {
+        let old = format!("{graph}\nargs={args}");
+        reject(
+            project,
+            &old,
+            "request",
+            "args",
+            "separate agent and operation",
+        );
+        reject(
+            project,
+            &old.replace("ask@1", "git.candidate@1"),
+            "request",
+            "args",
+            "integration.resolve",
+        );
+        let message = dir.cli(PLAN, 2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.contains("no per-candidate args")
+                && !message.contains("separate agent")
+                && !message.contains("uses")
+        );
+    }
     for (bad, reason) in [
         ("1", "string"),
         (r#""a\u0000b""#, "NUL"),
@@ -1992,9 +2346,9 @@ skill="ask"
         ("'-V'", "reserved"),
     ] {
         reject(
-            project,
-            &format!("{graph}\nargs=['private',{bad}]"),
-            "request",
+            &unused(&format!("args=['private',{bad}]")),
+            graph,
+            "agents.unused",
             "args[1]",
             reason,
         );
@@ -2029,27 +2383,22 @@ skill="ask"
         ),
     ] {
         for flag in flags {
-            let declaration = project.replace("codex", executor);
-            reject(
-                &format!("{declaration}args=['private','{flag}']"),
-                &format!("{graph}\nargs=[]"),
-                "ask@1",
-                "args[1]",
-                "reserved",
-            );
+            let declaration =
+                unused(&format!("args=['private','{flag}']")).replace("codex", executor);
+            reject(&declaration, graph, "agents.unused", "args[1]", "reserved");
         }
     }
     reject(
-        &format!("{project}[implementation]\nexecutor='claude'\nargs=['-p']"),
+        &unused("args=['--all']"),
         graph,
-        "implementation",
+        "agents.unused",
         "args[0]",
         "reserved",
     );
     reject(
-        project,
-        &format!("{graph}\nargs=['--all']"),
-        "request",
+        &unused("args=['-p']").replace("codex", "claude"),
+        graph,
+        "agents.unused",
         "args[0]",
         "reserved",
     );
@@ -2072,7 +2421,7 @@ skill="ask"
     }
     for (value, reason) in [("false", "string"), ("'bad value'", "whitespace")] {
         reject(
-            &format!("{project}[implementation]\nexecutor='claude'\neffort={value}"),
+            &format!("{project}[implementation]\nagent='worker'\neffort={value}"),
             graph,
             "implementation",
             "effort",
@@ -2097,6 +2446,13 @@ skill="ask"
         ("workflow", "workflow='child'"),
     ] {
         let other = format!("{project}[operations.'other@1']\nkind='{kind}'\n{extra}");
+        reject(
+            &format!("{other}\nagent='worker'"),
+            graph,
+            "other@1",
+            "agent",
+            "unknown field",
+        );
         reject(
             &format!("{other}\nargs=[]"),
             graph,
@@ -2161,14 +2517,18 @@ verify=["verify"]
 [operations."nested@1"]
 kind="workflow"
 workflow="child"
+[agents.claude]
+executor="claude"
+[agents.opencode2]
+executor="opencode2"
 [operations."other@1"]
 kind="agent"
-executor="claude"
+agent="claude"
 instruction="review"
 effort="Level"
 [operations."ask@1"]
 kind="agent"
-executor="opencode2"
+agent="opencode2"
 skill="ask"
 "#;
     let graph = "version=1\n[[nodes]]\nid='request'\nuses='ask@1'";
@@ -2225,7 +2585,7 @@ skill="ask"
     reject(PLAN, &hint);
     dir.write(
         "autopilot.toml",
-        &format!("{project}[implementation]\nexecutor='opencode2'\neffort='x#y'"),
+        &format!("{project}[implementation]\nagent='opencode2'\neffort='x#y'"),
     );
     reject(PLAN, &["autopilot.toml", "implementation", "effort", "#"]);
     dir.write("autopilot.toml", project);
@@ -2752,7 +3112,7 @@ inputs.docs={from="input.docs"}
     dyn_dir.write(
         "autopilot.toml",
         &format!(
-            "{comp_config}\n[operations.'inner@1']\nkind='workflow'\nworkflow='inner'\n[operations.'file-read@1']\nkind='external'\nargv=['read']\ninputs.doc={{type='string',format='artifact'}}\noutputs.out={{type='string',format='artifact'}}\n[operations.'scalar@1']\nkind='external'\nargv=['scalar']\noutputs.one={{type='string'}}\noutputs.file={{type='string',format='artifact'}}\noutputs.untyped={{type='array'}}\noutputs.nums={{type='array',items={{type='integer'}}}}\n[operations.'agent-item@1']\nkind='agent'\nexecutor='opencode2'\ninstruction='one'\ninputs.company={{type='string'}}\noutputs.report={{type='string'}}\n"
+            "{comp_config}\n[operations.'inner@1']\nkind='workflow'\nworkflow='inner'\n[operations.'file-read@1']\nkind='external'\nargv=['read']\ninputs.doc={{type='string',format='artifact'}}\noutputs.out={{type='string',format='artifact'}}\n[operations.'scalar@1']\nkind='external'\nargv=['scalar']\noutputs.one={{type='string'}}\noutputs.file={{type='string',format='artifact'}}\noutputs.untyped={{type='array'}}\noutputs.nums={{type='array',items={{type='integer'}}}}\n[agents.opencode2]\nexecutor='opencode2'\n[operations.'agent-item@1']\nkind='agent'\nagent='opencode2'\ninstruction='one'\ninputs.company={{type='string'}}\noutputs.report={{type='string'}}\n"
         ),
     );
     dyn_dir.write(
@@ -3062,6 +3422,8 @@ fn compilation() {
     foreach();
     opencode_settings();
     agent_settings();
+    project_agents();
+    agent_migration();
     invalid_agent_settings();
     retry_settings();
     let dir = Sandbox::new();
@@ -4452,7 +4814,7 @@ fn review_plans() {
     );
 
     for bad in [
-        project.replace("executor = \"codex\"", "executor = 'codex'\nskill='x'"),
+        project.replace("agent = \"codex\"", "agent = 'codex'\nskill='x'"),
         project.replace("type = \"boolean\"", "type = 'string'"),
         project.replace("type = \"string\", format", "type = 'object', format"),
         project.replace(
@@ -4733,10 +5095,7 @@ fn queue_scope() {
     let workflow = fs::read_to_string(dir.root.path().join(heavy))
         .unwrap()
         .replace("id = \"impl\"", "id = \"impl\"\neffort='high'")
-        .replace(
-            "id = \"candidate\"",
-            "id = \"candidate\"\nmodel='custom'\nargs=['--custom']",
-        );
+        .replace("id = \"candidate\"", "id = \"candidate\"\nmodel='custom'");
     dir.write(heavy, &workflow);
     fs::create_dir(dir.root.path().join("no-tools")).unwrap();
     dir.write(
@@ -4821,7 +5180,7 @@ inputs.candidate = { from = "verify.commit" }
     );
     // The same virtual checkout also covers the optional Resolve phase.
     let opencode = project
-        .replacen("executor = \"codex\"", "executor = \"opencode2\"", 2)
+        .replace("executor = \"codex\"", "executor = \"opencode2\"")
         .replace("model='resolver'\n", "");
     dir.write("autopilot.toml", &opencode);
     dir.write(heavy, &workflow.replace("model='custom'", ""));
@@ -4889,8 +5248,11 @@ inputs.candidate = { from = "verify.commit" }
             .unwrap()
             .contains("candidate.retry")
     );
-    dir.write("autopilot.toml", &opencode);
-    dir.write(heavy, &workflow.replace("--custom", "--server=url"));
+    dir.write(
+        "autopilot.toml",
+        &opencode.replace("--resolve", "--server=url"),
+    );
+    dir.write(heavy, &workflow);
     let invalid = dir.cli(&add, 2);
     assert_eq!(invalid["error"]["code"], "invalid_project");
     assert_eq!(
@@ -4901,9 +5263,10 @@ inputs.candidate = { from = "verify.commit" }
         )["error"]
     );
     let message = invalid["error"]["message"].as_str().unwrap();
-    for part in ["implement-heavy.toml", "candidate", "args[0]"] {
+    for part in ["autopilot.toml", "agents.resolver", "args[0]"] {
         assert!(message.contains(part), "{message}");
     }
+    dir.write("autopilot.toml", &opencode);
     dir.write(heavy, &workflow.replace("model='custom'", ""));
     assert_eq!(dir.cli(&["queue"], 0), queue);
     let refusal = dir.cli(&add, 2);
@@ -4967,21 +5330,20 @@ id="audit""#)
     );
     assert_eq!(
         checked["nodes"]["J1/candidate"]["args"],
-        json!(["--custom"])
+        json!(["--resolve"])
     );
     assert_eq!(checked["nodes"]["J1/impl"]["args"], json!(["--writer"]));
     dir.write(
-        heavy,
-        &workflow
-            .replace("['--custom']", "[]")
-            .replace("effort='high'", "effort='high'\nargs=[]"),
+        "autopilot.toml",
+        &opencode
+            .replace("['--resolve']", "[]")
+            .replace("['--writer']", "[]"),
     );
     assert!(
         !dir.start(&add)
             .wait(0)
             .contains("widen the agent's permissions")
     );
-    dir.write(heavy, &workflow);
     dir.write("autopilot.toml", &project);
     let listing = dir.cli(&["available"], 0);
     validate(
@@ -5316,7 +5678,7 @@ id="audit""#)
                 && line.contains("codex")
                 && line.contains("model = custom")
                 && line.contains("effort = deep")
-                && line.contains(r#"args = ["--custom"]"#),
+                && line.contains(r#"args = ["--resolve"]"#),
             "{line}"
         );
         assert!(!text.contains("model = resolver"));
@@ -5424,13 +5786,13 @@ fn reuse(dir: &Sandbox, config: &str) {
     for kind in ["command", "approval", "agent", "workflow"] {
         let extra = match kind {
             "command" => "argv=['tool']",
-            "agent" => "executor='codex'\ninstruction='Read'",
+            "agent" => "agent='codex'\ninstruction='Read'",
             "workflow" => "workflow='send'",
             _ => "",
         };
         dir.write(
             "autopilot.toml",
-            &format!("{config}\n[operations.'other@1']\nkind='{kind}'\n{extra}\nreuse=true"),
+            &format!("{config}\n[agents.codex]\nexecutor='codex'\n[operations.'other@1']\nkind='{kind}'\n{extra}\nreuse=true"),
         );
         let error = dir.cli(&plan, 2);
         assert!(

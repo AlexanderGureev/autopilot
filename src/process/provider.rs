@@ -258,6 +258,7 @@ impl dyn Adapter {
             executor,
             task,
             settings,
+            ..
         } = &def.operation
         else {
             unreachable!()

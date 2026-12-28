@@ -188,9 +188,11 @@ pub(super) fn actor(locale: &Locale, s: &Session, id: &str, full: bool) -> Actor
         Operation::Command { argv } | Operation::External { argv, .. } => {
             plain(PLAIN, command(argv))
         }
-        Operation::Agent { executor, .. } => Actor {
+        Operation::Agent {
+            agent, executor, ..
+        } => Actor {
             style: VIOLET,
-            name: executor.clone(),
+            name: crate::cli::observation::agent_name(agent, executor),
             mark: mark(executor),
         },
         Operation::Approval => plain(GOLD, tr!(locale, "Owner")),

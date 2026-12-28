@@ -257,38 +257,6 @@ impl super::Catalog {
         Some((name, executor))
     }
 
-    pub(crate) fn check_declarations(
-        &self,
-        check: impl Fn(&str, &super::AgentSettings) -> Result<(), String>,
-    ) -> Result<(), String> {
-        if let Some(author) = &self.config.implementation {
-            check(&author.executor, &author.settings)
-                .map_err(|e| format!("autopilot.toml [implementation] {}: {e}", author.executor))?;
-        }
-        for (name, def) in &self.definitions {
-            if let super::Operation::Agent {
-                executor, settings, ..
-            } = &def.operation
-            {
-                let file = def.package.as_deref().map_or_else(
-                    || "autopilot.toml".to_owned(),
-                    |pkg| format!("autopilot.vendor/{pkg}/autopilot.toml"),
-                );
-                check(executor, settings)
-                    .map_err(|e| format!("{file} operations.{name} {executor}: {e}"))?;
-            }
-        }
-        for graph in self.graphs.values() {
-            for node in &graph.source.nodes {
-                if let Some((_, executor)) = self.agent(&node.uses) {
-                    check(executor, &node.settings)
-                        .map_err(|e| format!("{} {} {executor}: {e}", graph.file, node.id))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     // Only the chosen plan has to supply a complete combination. In
     // particular, an operation may leave the model to individual callers.
     pub(crate) fn check_calls(

@@ -376,7 +376,7 @@ impl Frame<'_> {
         let attempts: Vec<_> = self.s.current_attempts().collect();
         attempts.iter().rev().find_map(|a| {
             let id = &a.action.node_id;
-            let author = matches!(a.source, Source::Agent(_))
+            let author = matches!(a.source, Source::Agent { .. })
                 && graph.steps.contains(id)
                 && !self.s.plan.nodes[id].check;
             author.then(|| a.agent_message().and_then(headline))?

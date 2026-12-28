@@ -258,6 +258,7 @@ pub(crate) struct RetryProposal {
     pub attempt_id: String,
     pub cursor: usize,
     pub mode: Mode,
+    pub agent: String,
     pub executor: String,
     pub reason: Message,
     pub versions: Map<u64>,
@@ -318,12 +319,19 @@ impl Session {
         } else {
             msg!("Retry the step once.")
         };
+        let super::Operation::Agent {
+            agent, executor, ..
+        } = &a.assignment.operation
+        else {
+            unreachable!("only an agent attempt can be retried manually")
+        };
         Ok(RetryProposal {
             node_id: step.into(),
             attempt_id: a.attempt_id.clone(),
             cursor,
             mode,
-            executor: a.assignment.provider().unwrap().into(),
+            agent: agent.clone(),
+            executor: executor.clone(),
             reason: Message::joined(" · ", reason),
             versions: a
                 .inputs

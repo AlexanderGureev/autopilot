@@ -43,7 +43,7 @@ fn agent(timeout: Duration) -> Sandbox {
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    s.write("autopilot.toml","version=2\n[execution]\nretry={limit=2,on=['unstarted']}\n[operations.'a@1']\nkind='agent'\nexecutor='claude'\ninstruction='build'");
+    s.write("autopilot.toml","version=2\n[execution]\nretry={limit=2,on=['unstarted']}\n[agents.claude]\nexecutor='claude'\n[operations.'a@1']\nkind='agent'\nagent='claude'\ninstruction='build'");
     s.write(
         "workflows/w.toml",
         &format!(

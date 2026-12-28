@@ -26,7 +26,7 @@ pub(crate) fn reader(
         Source::Git => return Err(msg!("Git has no process streams")),
         Source::Command(_) => Format::Text,
         Source::External(_) => Format::Hidden,
-        Source::Agent(name) => Format::Provider(
+        Source::Agent { executor: name, .. } => Format::Provider(
             *providers
                 .get(name)
                 .ok_or_else(|| msg!("Unknown executor {name}", name))?,

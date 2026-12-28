@@ -127,7 +127,7 @@ pub(crate) enum Source<'a> {
     Git,
     Command(&'a [String]),
     External(&'a [String]),
-    Agent(&'a str),
+    Agent { agent: &'a str, executor: &'a str },
 }
 
 impl<'a> Source<'a> {
@@ -136,7 +136,9 @@ impl<'a> Source<'a> {
             Operation::Local => Self::Git,
             Operation::Command { argv } => Self::Command(argv),
             Operation::External { argv, .. } => Self::External(argv),
-            Operation::Agent { executor, .. } => Self::Agent(executor),
+            Operation::Agent {
+                agent, executor, ..
+            } => Self::Agent { agent, executor },
             _ => unreachable!("only executable operations issue actions"),
         }
     }
@@ -548,7 +550,7 @@ pub(super) fn visible(a: &Action) -> Action {
 
 impl Attempt<'_> {
     pub fn hidden(&self) -> bool {
-        matches!(self.source, Source::Agent(_))
+        matches!(self.source, Source::Agent { .. })
             && (self.action.has_diagnostics()
                 || self.result.is_some_and(|r| {
                     !r.diagnostics.stderr.is_empty() || r.diagnostics.stderr_tail.is_some()

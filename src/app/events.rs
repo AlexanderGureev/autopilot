@@ -312,7 +312,7 @@ impl Session {
         if let Some(t) = &timeline {
             for attempt in self.attempts() {
                 let id = &attempt.action.attempt_id;
-                if matches!(attempt.source, Source::Agent(_)) {
+                if matches!(attempt.source, Source::Agent { .. }) {
                     agents.insert(id.clone());
                 }
                 if filter.is_some_and(|key| key != id)
@@ -503,31 +503,38 @@ fn drain(
     }
 }
 
+pub(crate) struct ActionView<'a> {
+    pub kind: &'static str,
+    pub attempt_id: &'a str,
+    pub operation: Option<&'a super::Operation>,
+    pub timeout_ms: Option<u64>,
+    pub retry: Option<&'a crate::core::RetryOrigin>,
+    pub reuse: Option<&'a super::Reuse>,
+}
+
 impl EventView {
-    pub fn actions(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            &'static str,
-            &str,
-            Option<u64>,
-            Option<&crate::core::RetryOrigin>,
-            Option<&super::Reuse>,
-        ),
-    > {
+    pub fn actions(&self) -> impl Iterator<Item = ActionView<'_>> {
         self.actions.iter().map(|intent| match intent {
-            Intent::Start(a) => (
-                if a.reuse.is_some() {
+            Intent::Start(a) => ActionView {
+                kind: if a.reuse.is_some() {
                     "reserve"
                 } else {
                     "start"
                 },
-                a.attempt_id.as_str(),
-                a.timeout_ms,
-                a.retry.as_ref(),
-                a.reuse.as_ref(),
-            ),
-            Intent::Stop { attempt_id } => ("stop", attempt_id.as_str(), None, None, None),
+                attempt_id: &a.attempt_id,
+                operation: Some(&a.assignment.operation),
+                timeout_ms: a.timeout_ms,
+                retry: a.retry.as_ref(),
+                reuse: a.reuse.as_ref(),
+            },
+            Intent::Stop { attempt_id } => ActionView {
+                kind: "stop",
+                attempt_id,
+                operation: None,
+                timeout_ms: None,
+                retry: None,
+                reuse: None,
+            },
         })
     }
 }

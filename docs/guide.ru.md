@@ -133,7 +133,9 @@ outputs.count = { type = "integer" }
 
 ## Агенты и обязательные проверки
 
-Для `agent` укажите `executor` (`codex`, `claude`, `agy` или `opencode2`) и `instruction` или `skill`. Перед запуском настройте CLI провайдера и его разрешения.
+В `autopilot.toml` объявите агента в `[agents.ИМЯ]`. Поле `executor` выбирает адаптер и программу (`codex`, `claude`, `agy` или `opencode2`). Настройте CLI провайдера и проверьте его права. В операции `kind = "agent"` укажите имя в `agent` и задачу в `instruction` или `skill`. Для встроенных авторов задайте ссылку `agent` в `[implementation]`.
+
+Команда `ap get agents` показывает список, а `ap get agents ИМЯ --json` — одно объявление. Обе читают только корневой `autopilot.toml`. Операции пакета выбирают агентов внутри пакета. В плане у их имён есть префикс пакета.
 
 1. Укажите каждому ревьюеру `check = true`, общий `inputs.subject` и логический выход `accepted`.
 2. Разрешите автору одну доработку через `maxRepairs = 1`. Ревьюеры заново проверят исправленную версию. В [примере](../examples/article/workflows/report-recheck.toml) отдельная проверка получает замечания прошлых раундов через `rejections`.
@@ -141,13 +143,19 @@ outputs.count = { type = "integer" }
 
 ### Подключение Codex и Claude
 
-В `ap demo` выберите `feature`, нажмите `c` и сохраните копию `autopilot-feature`. Войдите в [Codex CLI](https://github.com/openai/codex) и [Claude Code](https://github.com/anthropics/claude-code). В `autopilot.toml` копии замените только `implement@1` и `review@1`. Оставьте [граф](../examples/feature/workflows/feature.toml) и тесты без изменений.
+В `ap demo` выберите `feature`, нажмите `c` и сохраните копию `autopilot-feature`. Войдите в [Codex CLI](https://github.com/openai/codex) и [Claude Code](https://github.com/anthropics/claude-code). В `autopilot.toml` копии объявите агентов и замените операции `implement@1` и `review@1`. Оставьте [граф](../examples/feature/workflows/feature.toml) и тесты без изменений.
 
 ```toml
-[operations."implement@1"]
-kind = "agent"
+[agents.codex]
 executor = "codex"
 args = ["--sandbox", "workspace-write"]
+
+[agents.claude]
+executor = "claude"
+
+[operations."implement@1"]
+kind = "agent"
+agent = "codex"
 instruction = """
 Write tasks.py under request.artifactDir for inputs.task. On repair read previousOutputs.script.value
 relative to workspace and save the corrected script under the new request.artifactDir.
@@ -158,7 +166,7 @@ outputs.script = { type = "string", format = "artifact" }
 
 [operations."review@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 instruction = """
 Review the script inputs.subject without editing it. inputs.mode names the output to check, json or text.
 Return outputs.accepted. If it is false, list the issues in message.
@@ -179,7 +187,9 @@ ap run
 
 ### Настройки провайдера
 
-Задайте `model` и `effort` в операции. Узел может заменить каждое поле отдельно. Каждый элемент `args` передаётся как один аргумент. Узел заменяет весь список, `args = []` очищает его. Аргументы могут расширять права и видны в плане и списке процессов. Не передавайте в них секреты.
+Каждый элемент `args` у агента передаётся как один буквальный аргумент. Аргументы могут расширять права и видны в плане и списке процессов. Не передавайте в них секреты. Проверьте, что провайдер поддерживает выбранные `model` и `effort`. Для каждого поля отдельно Autopilot берёт значение узла, затем операции или `[implementation]`, затем агента. Если поле нигде не задано, выбор остаётся за провайдером.
+
+**Переход со старой записи.** Сохраните `version = 2`. Перенесите `executor`, `args` и общие настройки модели из операции или `[implementation]` в `[agents.ИМЯ]`. На их месте укажите `agent = "ИМЯ"`. Одинаковые настройки можно объединить. Правка объявления меняет все ссылающиеся на него операции с учётом их уточнений. Чтобы перевести часть операций на другого агента, поменяйте ссылку в каждой из них. Если узел раньше заменял `args`, заведите отдельного агента и операцию, как в примере ниже. Все `git.candidate@1` используют одну операцию `integration.resolve`. Отдельных аргументов для кандидата нет. Его `model` и `effort` действуют только в фазе `Resolve`. Открытые запуски сохраняют свои определения и сборку.
 
 #### Модель и уровень рассуждения
 
@@ -190,10 +200,13 @@ ap run
 # autopilot.toml
 version = 2
 
-[operations."review@1"]
-kind = "agent"
+[agents.codex]
 executor = "codex"
 model = "gpt-5.4"
+
+[operations."review@1"]
+kind = "agent"
+agent = "codex"
 effort = "medium"
 instruction = "Review inputs.topic without editing and list the issues in message."
 inputs.topic = { type = "string" }
@@ -226,11 +239,23 @@ inputs.topic = { value = "State transitions" }
 # autopilot.toml
 version = 2
 
+[agents.report]
+executor = "agy"
+args = ["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}']
+
+[agents.plain]
+executor = "agy"
+args = []
+
 [operations."review@1"]
 kind = "agent"
-executor = "agy"
+agent = "report"
 instruction = "Review the document and report the issues."
-args = ["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}']
+
+[operations."plain@1"]
+kind = "agent"
+agent = "plain"
+instruction = "Review the document and report the issues."
 ```
 
 ```toml
@@ -243,15 +268,14 @@ uses = "review@1"
 
 [[nodes]]
 id = "plain"
-uses = "review@1"
-args = []
+uses = "plain@1"
 ```
 
 </details>
 
 #### OpenCode 2
 
-Укажите `effort` отдельно от имени модели. Сохраните сессию и её папку для ответов и доработок.
+Если задаёте `effort`, укажите и `model`. Передавайте их отдельными полями. Сохраните сессию и её папку для ответов и доработок.
 
 <details>
 <summary>OpenCode с условным именем модели · <code>ap plan --workflow opencode-review</code></summary>
@@ -260,10 +284,13 @@ args = []
 # autopilot.toml
 version = 2
 
-[operations."review@1"]
-kind = "agent"
+[agents.opencode2]
 executor = "opencode2"
 model = "acme/review"
+
+[operations."review@1"]
+kind = "agent"
+agent = "opencode2"
 effort = "medium"
 instruction = "Review request.inputs.topic without editing and write the conclusion to outputs.text."
 inputs.topic = { type = "string" }

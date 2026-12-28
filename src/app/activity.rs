@@ -357,7 +357,7 @@ impl Attempt<'_> {
 
     pub fn agent_message(&self) -> Option<&str> {
         let result = self.result?;
-        if !matches!(self.source, Source::Agent(_)) || result.diagnostics.session.is_none() {
+        if !matches!(self.source, Source::Agent { .. }) || result.diagnostics.session.is_none() {
             return None;
         }
         match result.outcome {
@@ -397,8 +397,8 @@ impl Attempt<'_> {
                 }
                 // A failed response can be an adapter error, already shown
                 // as a notice even if the session was known before validation.
-                (Source::Agent(_), Outcome::Failed { .. }) if log => {}
-                (Source::Agent(_), _) if let Some(message) = self.agent_message() => {
+                (Source::Agent { .. }, Outcome::Failed { .. }) if log => {}
+                (Source::Agent { .. }, _) if let Some(message) = self.agent_message() => {
                     add("message", message)
                 }
                 _ => {}
@@ -488,7 +488,7 @@ impl Attempt<'_> {
             data.last_activity = Known(fallback(entry));
         }
 
-        if matches!(self.source, Source::Agent(_)) && self.active {
+        if matches!(self.source, Source::Agent { .. }) && self.active {
             data.current = if live && calls.len() == 1 && batch.error.is_none() {
                 Known(project(calls.values().next().unwrap()))
             } else {
@@ -659,7 +659,9 @@ impl Output {
                     "unknown",
                 ));
             } else if !self.seen && (!self.waiting || done) {
-                let (status, message) = if done && self.log && matches!(a.source, Source::Agent(_))
+                let (status, message) = if done
+                    && self.log
+                    && matches!(a.source, Source::Agent { .. })
                 {
                     (
                         "empty",

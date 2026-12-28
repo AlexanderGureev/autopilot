@@ -239,7 +239,7 @@ story.exercise = "Before running, change Seats in inbox/workshop.txt to 6. Run t
 steps = { author = "Drafting flyer.md", review = "Checking facts", publish = "Publishing flyer.md" }
 instructions = """
 Save the files with their paths in an empty directory. You need Python 3 and /usr/bin/env. No Claude Code installation, subscription, keys, proxies or network are used.
-Warning: outside ./bin/demo-env, a regular agent workflow with executor = "claude" may invoke an installed Claude Code client on your PATH. Always run commands in this copy through ./bin/demo-env:
+Warning: outside ./bin/demo-env, a workflow using [agents.claude] may invoke an installed Claude Code client on your PATH. Always run commands in this copy through ./bin/demo-env:
   chmod +x bin/claude bin/demo-env bin/publish
   {{commands}}
 The local simulator handles claude inside ./bin/demo-env while Autopilot handles sessions, tool events, questions and retries. Author reads workshop.txt and pauses with a question for the headline (for example, Saturday in Clay). To watch, answer, resume or retry from another shell without calling a system client:
@@ -307,7 +307,7 @@ story.exercise = "Read channels.json and both files in requests/. After the run,
 steps = { author = "Adding channel", show = "Reading channels.json" }
 instructions = """
 Save the files with their paths in an empty directory without .git. You need Python 3, Git 2.36 or later, and /usr/bin/env. No Claude Code installation, keys, proxies, network or real notification delivery are used.
-Warning: outside ./bin/demo-env, a regular agent workflow with executor = "claude" may invoke an installed Claude Code client on your PATH. Always run commands in this copy through ./bin/demo-env:
+Warning: outside ./bin/demo-env, a workflow using [agents.claude] may invoke an installed Claude Code client on your PATH. Always run commands in this copy through ./bin/demo-env:
   chmod +x bin/claude bin/demo-env bin/channels bin/verify
   {{commands}}
   ./bin/demo-env ap status

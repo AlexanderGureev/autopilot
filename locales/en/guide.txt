@@ -24,13 +24,17 @@ Run trusted programs only. They have your permissions.
 Build your own
   ap get workflows
   ap get operations
+  ap get agents
   ap get plan --json
   ap get run --json
 Use data.nodes on a workflow card to find operations. Check data.schemas
 for project and workflow fields, and the run help for executor replies.
 Pass strings literally with --input name=value and other types as JSON.
-An agent node overrides the whole argument list. Use args = [] to clear
-it. Flags such as --settings can change permissions. Keep secrets out.
+Set executor and optional args in [agents.NAME]. Reference it with
+agent = "NAME" in an agent operation or [implementation]. Override model
+and effort independently on the operation or node. For different rights
+use a separate agent and operation. Flags such as --settings can change
+permissions. Keep secrets out.
 
 Queue and results
   ap available

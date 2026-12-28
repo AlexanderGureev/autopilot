@@ -33,9 +33,18 @@ pub(crate) fn create(root: &Path, files: &[(&str, &str)]) -> io::Result<()> {
     written
 }
 
+fn configuration() -> Result<String, Error> {
+    let (file, _) = crate::app::receipt::regular(Path::new("autopilot.toml"))
+        .map_err(|e| Error::Io(format!("autopilot.toml: {e}").into()))?;
+    io::read_to_string(file).map_err(|e| Error::Io(format!("autopilot.toml: {e}").into()))
+}
+
+pub(crate) fn agents() -> Result<Project, Error> {
+    Project::read_agents(&configuration()?).map_err(|e| Error::project(e.into()))
+}
+
 pub(crate) fn queue_workspace() -> Result<QueueWorkspace, Error> {
-    let project = read(Path::new("autopilot.toml"))?;
-    Ok(Project::read(&project)
+    Ok(Project::read(&configuration()?)
         .map_err(|e| Error::project(e.into()))?
         .execution
         .queue_workspace)

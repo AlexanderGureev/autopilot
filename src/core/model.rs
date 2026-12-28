@@ -356,6 +356,7 @@ pub(crate) enum Operation {
     },
     Approval,
     Agent {
+        agent: String,
         executor: String,
         #[serde(flatten)]
         settings: AgentSettings,

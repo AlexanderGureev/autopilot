@@ -58,7 +58,7 @@ impl Transcript {
             *self = Self {
                 attempt: Some(index),
                 pinned: self.pinned,
-                agent: matches!(attempt.source, Source::Agent(_)),
+                agent: matches!(attempt.source, Source::Agent { .. }),
                 expanded: self.expanded,
                 ..Default::default()
             };
@@ -89,7 +89,7 @@ impl Transcript {
         match key {
             b'[' => self.pinned = Some(index.saturating_sub(1)),
             b']' => self.pinned = Some((index + 1).min(step.attempts.len() - 1)),
-            _ if matches!(step.attempts[index].source, Source::Agent(_)) => {
+            _ if matches!(step.attempts[index].source, Source::Agent { .. }) => {
                 self.expanded = !self.expanded;
                 self.cache.clear();
                 if let Some(p) = &mut self.position {
@@ -271,7 +271,9 @@ fn actor(locale: &Locale, attempt: &Attempt) -> String {
         Source::Git => "Git".into(),
         Source::Command(_) => tr!(locale, "Command"),
         Source::External(_) => "External".into(),
-        Source::Agent(name) => return name.into(),
+        Source::Agent { agent, executor } => {
+            return crate::cli::observation::agent_name(agent, executor);
+        }
     };
     match &attempt.action.work {
         Some(w) => format!("{who}  ·  {:?}", w.phase),
@@ -285,7 +287,7 @@ fn introduction(attempt: &Attempt) -> Vec<Item> {
             Item::Text(BOLD, format!("$ {}", command_line(argv))),
             Item::Gap,
         ],
-        Source::Git | Source::Agent(_) => Vec::new(),
+        Source::Git | Source::Agent { .. } => Vec::new(),
     }
 }
 
@@ -547,7 +549,7 @@ impl Transcript {
             // Git has no feed of its own, only a result.
             let compact = a.transferred()
                 || match a.source {
-                    Source::Agent(_) => !self.expanded,
+                    Source::Agent { .. } => !self.expanded,
                     Source::Git => true,
                     Source::Command(_) | Source::External(_) => false,
                 };
@@ -621,7 +623,7 @@ impl Transcript {
                 }
             } else {
                 intro = introduction(a);
-                if let Source::Agent(_) = a.source
+                if let Source::Agent { .. } = a.source
                     && let Some(session) = a.session(self.feed.session.as_deref())
                 {
                     let line = tr!(locale, "Session  {id}", id = preview(session));

@@ -17,14 +17,52 @@ pub(crate) struct Git {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Implementation {
-    pub executor: String,
-    #[serde(flatten, deserialize_with = "AgentSettings::read")]
-    pub settings: AgentSettings,
+    pub agent: String,
+    #[serde(flatten, deserialize_with = "ModelSettings::read")]
+    pub settings: ModelSettings,
 }
 
 // JSON Schema's \s differs from Rust's Unicode White_Space.
 const AGENT_VALUE: &str =
     r"^(?!-)[^\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct ModelSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = AGENT_VALUE), extend("type" = "string"))]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = AGENT_VALUE), extend("type" = "string"))]
+    pub effort: Option<String>,
+}
+
+impl ModelSettings {
+    // Flattening hides the field path from the outer deserializer.
+    pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let settings: Self = serde_path_to_error::deserialize(d).map_err(D::Error::custom)?;
+        Self::validate::<D::Error>(&settings.model, &settings.effort)?;
+        Ok(settings)
+    }
+
+    fn validate<E: serde::de::Error>(
+        model: &Option<String>,
+        effort: &Option<String>,
+    ) -> Result<(), E> {
+        for (field, value) in [("model", model), ("effort", effort)] {
+            let Some(value) = value else { continue };
+            if value.is_empty()
+                || value.starts_with('-')
+                || value.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(E::custom(format!(
+                    "{field}: expected nonempty string without whitespace, control characters or leading '-'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct AgentSettings {
@@ -39,22 +77,25 @@ pub(crate) struct AgentSettings {
     pub args: Option<Vec<String>>,
 }
 
+impl From<&ModelSettings> for AgentSettings {
+    fn from(options: &ModelSettings) -> Self {
+        Self::default().with(options)
+    }
+}
+
 impl AgentSettings {
-    // Flattening hides the field path from the outer deserializer.
+    pub fn with(&self, overrides: &ModelSettings) -> Self {
+        Self {
+            model: overrides.model.as_ref().or(self.model.as_ref()).cloned(),
+            effort: overrides.effort.as_ref().or(self.effort.as_ref()).cloned(),
+            args: self.args.clone(),
+        }
+    }
+
     pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let settings: Self = serde_path_to_error::deserialize(d).map_err(D::Error::custom)?;
-        for (field, value) in [("model", &settings.model), ("effort", &settings.effort)] {
-            let Some(value) = value else { continue };
-            if value.is_empty()
-                || value.starts_with('-')
-                || value.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err(D::Error::custom(format!(
-                    "{field}: expected nonempty string without whitespace, control characters or leading '-'"
-                )));
-            }
-        }
+        ModelSettings::validate::<D::Error>(&settings.model, &settings.effort)?;
         for (index, arg) in settings.args.iter().flatten().enumerate() {
             if arg.contains('\0') {
                 return Err(D::Error::custom(format!(

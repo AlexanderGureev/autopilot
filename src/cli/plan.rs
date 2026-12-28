@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     command_line,
-    observation::{package_line, single_line},
+    observation::{agent_name, package_line, single_line},
 };
 use crate::app::{AgentTask, Condition, Map, Names, Operation, Phase, Plan, Queue, Resolved};
 use crate::locale::{Locale, tr};
@@ -311,6 +311,28 @@ fn header(locale: &Locale, plan: &Plan) -> String {
     text
 }
 
+pub(super) fn agent_details(
+    name: &str,
+    executor: &str,
+    settings: &crate::app::AgentSettings,
+) -> String {
+    let mut text = agent_name(name, executor);
+    append_settings(&mut text, settings);
+    text
+}
+
+fn append_settings(text: &mut String, settings: &crate::app::AgentSettings) {
+    if let Some(model) = &settings.model {
+        write!(text, "  ·  model = {model}").unwrap();
+    }
+    if let Some(effort) = &settings.effort {
+        write!(text, "  ·  effort = {effort}").unwrap();
+    }
+    if let Some(args) = &settings.args {
+        write!(text, "  ·  args = {}", agent_args(args)).unwrap();
+    }
+}
+
 pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
     match operation {
         Operation::Command { argv } => command_line(argv),
@@ -326,13 +348,19 @@ pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
         Operation::Approval => tr!(locale, "the owner approves a version"),
         Operation::Workflow { workflow } => tr!(locale, "workflow {name}", name = workflow),
         Operation::Local => tr!(locale, "local"),
-        Operation::Agent { executor, task, .. } => match task {
-            AgentTask::Skill(skill) => {
+        Operation::Agent {
+            agent,
+            executor,
+            task,
+            ..
+        } => {
+            let mut name = agent_name(agent, executor);
+            if let AgentTask::Skill(skill) = task {
                 let skill = tr!(locale, "skill {name}", name = brief(skill));
-                format!("{executor}  ·  {skill}")
+                write!(name, "  ·  {skill}").unwrap();
             }
-            AgentTask::Instruction(_) => executor.clone(),
-        },
+            name
+        }
     }
 }
 
@@ -355,15 +383,7 @@ pub(super) fn planned_action(locale: &Locale, plan: &Plan, id: &str) -> String {
     let assignment = plan.assignment(id, resolve.then_some(Phase::Resolve));
     let mut text = action(locale, &assignment.operation);
     if let Operation::Agent { settings, .. } = &assignment.operation {
-        if let Some(model) = &settings.model {
-            write!(text, "  ·  model = {model}").unwrap();
-        }
-        if let Some(effort) = &settings.effort {
-            write!(text, "  ·  effort = {effort}").unwrap();
-        }
-        if let Some(args) = &settings.args {
-            write!(text, "  ·  args = {}", agent_args(args)).unwrap();
-        }
+        append_settings(&mut text, settings);
     }
     if let Some(group) = &plan.nodes[id].foreach {
         return format!("foreach {} as {}  ·  {text}", group.from, group.item);

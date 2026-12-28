@@ -133,7 +133,9 @@ Declare trusted projects in `[packages]` and run `ap sync`. Share `autopilot.loc
 
 ## Agents and required checks
 
-An `agent` needs an `executor` (`codex`, `claude`, `agy` or `opencode2`) and an `instruction` or `skill`. Configure the provider CLI and its permissions before running.
+Declare an agent in `[agents.NAME]` in `autopilot.toml`. Its `executor` selects the adapter and program (`codex`, `claude`, `agy` or `opencode2`). Configure the provider CLI and check its permissions. In a `kind = "agent"` operation, set `agent` to the name and supply an `instruction` or `skill`. Set `agent` in `[implementation]` for the built-in authors.
+
+Use `ap get agents` for the list or `ap get agents NAME --json` for one definition. Both read only the root `autopilot.toml`. Package operations select agents within their own package. Their names carry the package prefix in the plan.
 
 1. Give each reviewer `check = true`, the same `inputs.subject` and a boolean output `accepted`.
 2. Set `maxRepairs = 1` on the author to allow one correction. Reviewers check the new version again. [Recheck](../examples/article/workflows/report-recheck.toml) passes earlier refusals to a separate check through `rejections`.
@@ -141,13 +143,19 @@ An `agent` needs an `executor` (`codex`, `claude`, `agy` or `opencode2`) and an 
 
 ### Connect Codex and Claude
 
-In `ap demo` select `feature`, press `c` and save `autopilot-feature`. Sign in to [Codex CLI](https://github.com/openai/codex) and [Claude Code](https://github.com/anthropics/claude-code). In the copy's `autopilot.toml` replace only `implement@1` and `review@1`. Keep the [graph](../examples/feature/workflows/feature.toml) and tests.
+In `ap demo` select `feature`, press `c` and save `autopilot-feature`. Sign in to [Codex CLI](https://github.com/openai/codex) and [Claude Code](https://github.com/anthropics/claude-code). In the copy's `autopilot.toml` declare the agents and replace `implement@1` and `review@1`. Keep the [graph](../examples/feature/workflows/feature.toml) and tests.
 
 ```toml
-[operations."implement@1"]
-kind = "agent"
+[agents.codex]
 executor = "codex"
 args = ["--sandbox", "workspace-write"]
+
+[agents.claude]
+executor = "claude"
+
+[operations."implement@1"]
+kind = "agent"
+agent = "codex"
 instruction = """
 Write tasks.py under request.artifactDir for inputs.task. On repair read previousOutputs.script.value
 relative to workspace and save the corrected script under the new request.artifactDir.
@@ -158,7 +166,7 @@ outputs.script = { type = "string", format = "artifact" }
 
 [operations."review@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 instruction = """
 Review the script inputs.subject without editing it. inputs.mode names the output to check, json or text.
 Return outputs.accepted. If it is false, list the issues in message.
@@ -179,7 +187,9 @@ ap run
 
 ### Provider settings
 
-Set `model` and `effort` on an operation. A node can override either. Each `args` entry is one literal argument. A node can replace the entire list. `args = []` clears it. Arguments can grant permissions and appear in the plan and process list. Keep secrets out.
+Each entry in the agent’s `args` is one literal argument. Arguments can grant permissions and appear in the plan and process list. Keep secrets out. Check that the provider supports your `model` and `effort`. Autopilot selects each field independently, starting with the node, then the operation or `[implementation]`, then the agent. An omitted field uses the provider default.
+
+**Moving an existing project.** Keep `version = 2`. Move `executor`, `args` and shared model settings from the operation or `[implementation]` to `[agents.NAME]`. Put `agent = "NAME"` in their place. Reuse one declaration for identical settings. Editing it affects every operation that refers to it, subject to individual overrides. To switch a subset of operations, change the reference in each one. If a node used to override `args`, give it a separate agent and operation as shown below. All `git.candidate@1` nodes share the operation selected by `integration.resolve`. A candidate has no separate arguments. Its `model` and `effort` apply only in the `Resolve` phase. Open runs keep their pinned definitions and build.
 
 #### Model and reasoning effort
 
@@ -190,10 +200,13 @@ Set `model` and `effort` on an operation. A node can override either. Each `args
 # autopilot.toml
 version = 2
 
-[operations."review@1"]
-kind = "agent"
+[agents.codex]
 executor = "codex"
 model = "gpt-5.4"
+
+[operations."review@1"]
+kind = "agent"
+agent = "codex"
 effort = "medium"
 instruction = "Review inputs.topic without editing and list the issues in message."
 inputs.topic = { type = "string" }
@@ -226,11 +239,23 @@ inputs.topic = { value = "State transitions" }
 # autopilot.toml
 version = 2
 
+[agents.report]
+executor = "agy"
+args = ["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}']
+
+[agents.plain]
+executor = "agy"
+args = []
+
 [operations."review@1"]
 kind = "agent"
-executor = "agy"
+agent = "report"
 instruction = "Review the document and report the issues."
-args = ["--settings", '{"permissions":{"allow":["read_file(/tmp/report data)"]}}']
+
+[operations."plain@1"]
+kind = "agent"
+agent = "plain"
+instruction = "Review the document and report the issues."
 ```
 
 ```toml
@@ -243,15 +268,14 @@ uses = "review@1"
 
 [[nodes]]
 id = "plain"
-uses = "review@1"
-args = []
+uses = "plain@1"
 ```
 
 </details>
 
 #### OpenCode 2
 
-Set `effort` separately from the model name. Keep the session and its directory for answers and repairs.
+When using `effort`, also set `model`. Keep the two values separate. Keep the session and its directory for answers and repairs.
 
 <details>
 <summary>OpenCode with a placeholder model · <code>ap plan --workflow opencode-review</code></summary>
@@ -260,10 +284,13 @@ Set `effort` separately from the model name. Keep the session and its directory 
 # autopilot.toml
 version = 2
 
-[operations."review@1"]
-kind = "agent"
+[agents.opencode2]
 executor = "opencode2"
 model = "acme/review"
+
+[operations."review@1"]
+kind = "agent"
+agent = "opencode2"
 effort = "medium"
 instruction = "Review request.inputs.topic without editing and write the conclusion to outputs.text."
 inputs.topic = { type = "string" }

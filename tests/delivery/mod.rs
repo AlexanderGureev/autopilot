@@ -899,7 +899,7 @@ after = ["first"]
         "autopilot.toml",
         &cfg.replace(
             "kind = \"command\"\nargv = [\"missing-review-tool\"]",
-            "kind = \"agent\"\nexecutor = \"claude\"\ninstruction = \"review\"",
+            "kind = \"agent\"\nagent = \"claude\"\ninstruction = \"review\"",
         ),
     );
     let missing = s.cli(&["run", "--workflow", "tools"], 1);
@@ -2564,7 +2564,7 @@ pub(super) fn conflicts() {
         }
         if automatic {
             project = project.replace("[git]", "[git]\nmaxRepairs=2");
-            project.push_str("\n[integration]\nresolve='resolve@1'\n[operations.'resolve@1']\nkind='agent'\nexecutor='codex'\ninstruction='resolve'");
+            project.push_str("\n[integration]\nresolve='resolve@1'\n[agents.codex]\nexecutor='codex'\n[operations.'resolve@1']\nkind='agent'\nagent='codex'\ninstruction='resolve'");
         }
         s.write("autopilot.toml", &project);
         s.write("result.txt", "original\n");

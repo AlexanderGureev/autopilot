@@ -55,6 +55,7 @@ impl app::Catalog {
                 .iter()
                 .map(|(key, p)| (key.clone(), p.retry_causes().to_vec()))
                 .collect(),
+            |key, settings| check_agent(&providers, key, settings),
             development::register,
             |catalog, plan, queue| {
                 development::configure(catalog, plan, queue)?;
@@ -63,12 +64,6 @@ impl app::Catalog {
             development::routes,
         )?;
         catalog.check_sources()?;
-        catalog.check_declarations(|key, settings| {
-            if let Some(provider) = providers.get(key) {
-                provider.declaration(settings)?;
-            }
-            Ok(())
-        })?;
         Ok(catalog)
     }
 
@@ -518,6 +513,29 @@ fn main() -> ExitCode {
             .map(|text| (0, Value::String(text)))
             .map_err(Failure::request),
         Ok(Args {
+            command:
+                Command::Get {
+                    topic: Some(topic),
+                    name,
+                },
+            json,
+        }) if topic == "agents" => project::agents()
+            .and_then(|project| {
+                let providers = providers();
+                project
+                    .check_agents("autopilot.toml", &|key, settings| {
+                        check_agent(&providers, key, settings)
+                    })
+                    .map_err(|e| Error::project(e.into()))?;
+                Ok(project)
+            })
+            .map_err(Failure::from)
+            .and_then(|project| {
+                cli::help::agents(spoken, &project, name.as_deref(), json)
+                    .map(|data| (0, data))
+                    .map_err(Failure::request)
+            }),
+        Ok(Args {
             command: Command::Get { topic, name },
             json,
         }) => {
@@ -925,30 +943,23 @@ fn channels() -> app::Map<app::Channel> {
     channels
 }
 
+fn check_agent(
+    providers: &app::Map<process::Provider>,
+    key: &str,
+    settings: &app::AgentSettings,
+) -> Result<(), String> {
+    providers
+        .get(key)
+        .ok_or_else(|| format!("unknown executor {key}, choose {:?}", providers.keys()))?
+        .declaration(settings)
+}
+
 fn validate_catalog(sources: &app::Sources) -> Result<app::Catalog, Error> {
     let catalog = app::Catalog::read_sources(sources).map_err(Error::Project)?;
     project::check_paths(&catalog.protected)?;
     catalog
         .check_channels(&channels())
         .map_err(Error::project)?;
-    let providers = providers();
-    for (name, def) in &catalog.definitions {
-        if let app::Operation::Agent { executor, .. } = &def.operation
-            && !providers.contains_key(executor)
-        {
-            let file = def.package.as_deref().map_or_else(
-                || "autopilot.toml".to_owned(),
-                |pkg| format!("autopilot.vendor/{pkg}/autopilot.toml"),
-            );
-            return Err(Error::project(
-                format!(
-                    "{file} {name}: unknown executor {executor}, choose {:?}",
-                    providers.keys()
-                )
-                .into(),
-            ));
-        }
-    }
     Ok(catalog)
 }
 

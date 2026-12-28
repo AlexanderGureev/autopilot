@@ -672,7 +672,7 @@ def agents():
     ordinary = base / "ordinary-claude"
     (ordinary / "workflows").mkdir(parents=True)
     (ordinary / "autopilot.toml").write_text(
-        'version = 2\n[operations."check@1"]\nkind = "agent"\nexecutor = "claude"\ninstruction = "ok"\n'
+        'version = 2\n[agents.claude]\nexecutor = "claude"\n[operations."check@1"]\nkind = "agent"\nagent = "claude"\ninstruction = "ok"\n'
     )
     (ordinary / "workflows/check.toml").write_text(
         'version = 1\n[[nodes]]\nid = "check"\nuses = "check@1"\n'

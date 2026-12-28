@@ -12,5 +12,8 @@ queueWorkspace = "git"
 [git]
 verify = ["./tools/check"]
 
-[implementation]
+[agents.codex]
 executor = "codex"
+
+[implementation]
+agent = "codex"

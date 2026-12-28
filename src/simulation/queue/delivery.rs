@@ -91,7 +91,7 @@ fn compilation(seed: u64) -> Result<(), Message> {
         PROJECT_EDIT.replace("kind = \"command\"", "kind='external'"),
         PROJECT_EDIT.replace(
             "kind = \"command\"\nargv = [\"./tools/generate\"]",
-            "kind='agent'\nexecutor='codex'\ninstruction='edit'",
+            "kind='agent'\nagent='codex'\ninstruction='edit'\n[agents.codex]\nexecutor='codex'",
         ),
     ] {
         let body = if project.contains("inside") {
@@ -354,7 +354,7 @@ fn writers(seed: u64) -> Result<(), Message> {
             "builder saw rejected edition",
         )?;
         s.replay()?;
-        let cfg=AUTHOR_PROJECT.replace("maxRepairs=2","maxRepairs=1").replace("[resources]","[integration]\nresolve='fix@1'\n[operations.'fix@1']\nkind='agent'\nexecutor='codex'\ninstruction='fix'\n[resources]");
+        let cfg=AUTHOR_PROJECT.replace("maxRepairs=2","maxRepairs=1").replace("[resources]","[integration]\nresolve='fix@1'\n[agents.codex]\nexecutor='codex'\n[operations.'fix@1']\nkind='agent'\nagent='codex'\ninstruction='fix'\n[resources]");
         let mut limited = begin(&catalog(&cfg, &flow, &[("inside", nested)])?, manual())?;
         drive(&mut limited, seed, |s, a, p| {
             Some(if p == Integrate {
@@ -428,9 +428,11 @@ argv = ["analyze"]
 inputs.module = { type = "string" }
 inputs.scope = { type = "string" }
 outputs.report = { type = "string", format = "artifact" }
+[agents.codex]
+executor = "codex"
 [operations."agent-analyze@1"]
 kind = "agent"
-executor = "codex"
+agent = "codex"
 instruction = "Analyse module"
 inputs.module = { type = "string" }
 inputs.scope = { type = "string" }
@@ -1183,7 +1185,7 @@ inputs.question = { value = "Confirm?" }"#,
         &format!("a nested call hid the reason to wait: {progress}"),
     )?;
 
-    let project=format!("{PROJECT_EDIT}\n[integration]\nresolve='fix@1'\n[operations.'fix@1']\nkind='agent'\nexecutor='codex'\ninstruction='fix'\n[operations.'audit@1']\nkind='external'\nargv=['audit']\ninputs.subject={{type='string'}}\noutputs.accepted={{type='boolean'}}").replace("[git]","[git]\nmaxRepairs=1");
+    let project=format!("{PROJECT_EDIT}\n[integration]\nresolve='fix@1'\n[agents.codex]\nexecutor='codex'\n[operations.'fix@1']\nkind='agent'\nagent='codex'\ninstruction='fix'\n[operations.'audit@1']\nkind='external'\nargv=['audit']\ninputs.subject={{type='string'}}\noutputs.accepted={{type='boolean'}}").replace("[git]","[git]\nmaxRepairs=1");
     let body=REVIEW.replace("id = \"verify\"","id='treeApproval'\nuses='project.approve@1'\ninputs.subject={from='snapshot.tree'}\ninputs.question={value='tree?'}\n[[nodes]]\nid='verify'\nafter=['treeApproval']").replace("after = [\"approve\"]","after=['audit']\n[[nodes]]\nid='audit'\nuses='audit@1'\ninputs.subject={from='approve.subject'}\ncheck=true");
     for mode in ["failed", "message", "negative"] {
         let graph = if mode == "negative" {

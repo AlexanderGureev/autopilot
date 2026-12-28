@@ -95,7 +95,8 @@ pub(crate) fn result(command: &str) -> Option<Value> {
             "type":["string","array","object"],
             "allOf":[{
                 "if":{"type":"object","required":["kind"],"properties":{"kind":{"const":"agent"}}},
-                "then":generator.subschema_for::<super::AgentSettings>()
+                "then":{"allOf":[generator.subschema_for::<super::AgentSettings>()],
+                        "required":["agent","executor"],"properties":{"agent":{"type":"string"},"executor":{"type":"string"}}}
             }],
             "if":{"type":"object","required":["direct"]},
             "then":{

@@ -6,9 +6,12 @@ directory = "inbox"
 workflow = "agents"
 inputs.brief = { from = "file" }
 
+[agents.claude]
+executor = "claude"
+
 [operations."author@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 description = "Local Claude simulator drafts flyer.md after asking the owner for a headline"
 instruction = "Role: author. Read request.inputs.brief. On the first attempt return blocked asking only for a headline (for example Saturday in Clay). After receiving request.requestId and request.answer, write flyer.md under request.artifactDir with the literal headline and all workshop facts."
 inputs.brief = { type = "string", format = "artifact" }
@@ -16,7 +19,7 @@ outputs.draft = { type = "string", format = "artifact" }
 
 [operations."review@1"]
 kind = "agent"
-executor = "claude"
+agent = "claude"
 description = "Local Claude simulator verifies flyer.md against workshop.txt (retries once after HTTP 429)"
 instruction = "Role: review. Read request.inputs.brief and request.inputs.subject. Verify studio, day, time, seats and price. Return accepted = true only when all facts match."
 inputs.brief = { type = "string", format = "artifact" }

@@ -107,11 +107,12 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
                 msg!("Do the task in a separate worktree"),
                 None,
             );
-            def.operation = Operation::Agent {
-                executor: implementation.executor.clone(),
-                settings: implementation.settings.clone(),
-                task: Task::Instruction(task.into()),
-            };
+            def.operation = p.agent_operation(
+                &implementation.agent,
+                &implementation.settings,
+                None,
+                Task::Instruction(task.into()),
+            );
             add(key, def)?;
             let mut graph: Workflow = parse(name, body)?;
             graph.nodes[0].max_repairs = Some(settings.max_repairs);
@@ -1027,7 +1028,13 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
     let declared = |uses: &str| {
         let def = &plan.definitions[uses];
         let operation = match &def.operation {
-            Operation::Agent { executor, task, .. } => Operation::Agent {
+            Operation::Agent {
+                agent,
+                executor,
+                task,
+                ..
+            } => Operation::Agent {
+                agent: agent.clone(),
                 executor: executor.clone(),
                 task: task.clone(),
                 settings: step.settings.clone(),
