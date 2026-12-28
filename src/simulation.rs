@@ -245,6 +245,25 @@ impl Runtime for Simulation {
     }
 }
 
+fn switch_to(session: &Session, step: &str, name: &str) -> Event {
+    use crate::app::{AgentAssignment, SwitchChange, SwitchScope};
+    let scope = SwitchScope {
+        step: Some(step.into()),
+        ..Default::default()
+    };
+    let change = SwitchChange::Replace {
+        agent: AgentAssignment {
+            name: name.into(),
+            executor: name.into(),
+            settings: Default::default(),
+        },
+        overrides: None,
+    };
+    Event::Switch {
+        rule: Box::new(session.state.bind_switch(&session.plan, scope, change)),
+    }
+}
+
 fn site(plan: &Plan, action: &crate::app::Action) -> crate::app::Site {
     use crate::app::{Launch, Site};
     let workspace = action.work.as_ref().map_or_else(
@@ -422,6 +441,7 @@ impl Recovery for Simulation {
 }
 
 enum BeforeAdmission {
+    Switch,
     Pause,
     Stop,
     Failure,
@@ -531,6 +551,12 @@ impl Storage for Memory {
             && let Some(race) = self.before_admission.take()
         {
             match race {
+                BeforeAdmission::Switch => {
+                    let mut peer = self.read("simulation")?;
+                    let event = switch_to(&peer, "go", "claude");
+                    peer.apply(&mut self.journal(), "simulation", event, r.time)
+                        .map_err(Message::from)?;
+                }
                 BeforeAdmission::Interrupt(signal) => signal.set(true),
                 BeforeAdmission::Failure => {
                     return Err(WriteError::Storage("admission not saved".into()));

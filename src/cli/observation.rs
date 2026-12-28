@@ -191,6 +191,99 @@ fn observed<T: serde::Serialize>(locale: &Locale, v: &Observed<T>) -> String {
     }
 }
 
+pub(super) fn args_warning(locale: &Locale) -> String {
+    tr!(
+        locale,
+        "The args parameters may widen the agent's permissions."
+    )
+}
+
+// Keep the list readable as JSON, including in the Markdown graph.
+pub(super) fn agent_args(args: &[String]) -> String {
+    let mut text = String::new();
+    for c in serde_json::to_string(args).unwrap().chars() {
+        // Escape markup, line separators and bidirectional controls in the displayed argv.
+        if display_control(c) || matches!(c, '<' | '>' | '&') {
+            write!(text, "\\u{:04x}", c as u32).unwrap();
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+pub(super) fn retry(locale: &Locale, policy: &crate::app::RetryPolicy) -> String {
+    if policy.limit == 0 {
+        return tr!(locale, "retry is off");
+    }
+    let causes = serde_json::to_string(&policy.on).unwrap();
+    let risk = if policy
+        .on
+        .iter()
+        .any(|c| *c != crate::app::RetryCause::Unstarted)
+    {
+        tr!(
+            locale,
+            "After the start external effects and costs may repeat"
+        )
+    } else {
+        tr!(locale, "only before the start")
+    };
+    let limit = tr!(
+        locale,
+        "retry up to {n} time" | "retry up to {n} times",
+        n = policy.limit
+    );
+    let delay = tr!(locale, "{n} s", n = policy.delay_ms.unwrap() / 1000);
+    format!("{limit} · {delay} · {causes} · {risk}")
+}
+
+pub(super) fn agent_details(
+    name: &str,
+    executor: &str,
+    settings: &crate::app::AgentSettings,
+) -> String {
+    let mut text = agent_name(name, executor);
+    append_settings(&mut text, settings);
+    text
+}
+
+pub(super) fn append_settings(text: &mut String, settings: &crate::app::AgentSettings) {
+    if let Some(model) = &settings.model {
+        write!(text, "  ·  model = {model}").unwrap();
+    }
+    if let Some(effort) = &settings.effort {
+        write!(text, "  ·  effort = {effort}").unwrap();
+    }
+    if let Some(args) = &settings.args {
+        write!(text, "  ·  args = {}", agent_args(args)).unwrap();
+    }
+}
+
+pub(super) fn agent_line(agent: &crate::app::AgentAssignment) -> String {
+    agent_details(&agent.name, &agent.executor, &agent.settings)
+}
+
+pub(super) fn next_agent(
+    locale: &Locale,
+    agent: &app::AgentAssignment,
+    policy: Option<&app::RetryPolicy>,
+) -> String {
+    let mut text = tr!(locale, "Next agent  {agent}", agent = agent_line(agent));
+    if let Some(policy) = policy {
+        write!(text, " · {}", retry(locale, policy)).unwrap();
+    }
+    if agent
+        .settings
+        .args
+        .as_ref()
+        .is_some_and(|args| !args.is_empty())
+    {
+        write!(text, "\n{}", args_warning(locale)).unwrap();
+    }
+    text
+}
+
 pub(super) fn agent_name(agent: &str, executor: &str) -> String {
     if agent == executor {
         agent.into()
@@ -1007,6 +1100,16 @@ pub(super) fn proposal(locale: &Locale, p: &app::control::RetryProposal, id: &st
         attempt = &p.attempt_id
     );
     write!(text, "\n{step}\n{}", locale.text(&p.reason)).unwrap();
+    write!(
+        text,
+        "\n{}",
+        next_agent(
+            locale,
+            &p.next_agent,
+            p.next_retry.as_ref().or(p.retry.as_ref())
+        )
+    )
+    .unwrap();
     for (name, version) in &p.versions {
         let input = tr!(locale, "Input {name} · version {version}", name, version);
         write!(text, "\n{input}").unwrap();
@@ -1168,6 +1271,18 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
             for (id, n) in &d.nodes {
                 let collision = d.advice.queue_workspace.is_none() && id == &d.job_id;
                 if d.node_id.is_none() && !collision {
+                    if let Some(agent) = &n.next_agent {
+                        let line = next_agent(
+                            locale,
+                            agent,
+                            n.next_retry.as_ref().or(n.planned.planned_agent_retry()),
+                        );
+                        write!(text, "\n{id} · ").unwrap();
+                        if !n.attempt_ids.is_empty() {
+                            write!(text, "{} → ", executor(locale, &n.executor)).unwrap();
+                        }
+                        text.push_str(&line);
+                    }
                     continue;
                 }
                 if collision {
@@ -1283,6 +1398,18 @@ pub(super) fn inspect(locale: &Locale, data: &Inspection, run: &str) -> String {
                 } else {
                     let executor = executor(locale, &n.executor);
                     write!(text, "\n{}", tr!(locale, "Planned    {executor}", executor)).unwrap();
+                }
+                if let Some(agent) = &n.next_agent {
+                    write!(
+                        text,
+                        "\n{}",
+                        next_agent(
+                            locale,
+                            agent,
+                            n.next_retry.as_ref().or(n.planned.planned_agent_retry())
+                        )
+                    )
+                    .unwrap();
                 }
                 if let Some(site) = &n.site {
                     let dir = escaped(&site.workspace);
@@ -1430,6 +1557,18 @@ pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
             }
             if let Some(next) = &r.next_read {
                 write!(text, "  → {}", hint(next)).unwrap();
+            }
+        }
+        PublicEvent::Full(app::Event::Switch { rule }) => {
+            write!(
+                text,
+                "switch  scope={}  change={}",
+                serde_json::json!(rule.scope),
+                serde_json::json!(rule.change)
+            )
+            .unwrap();
+            if let Some(member) = &rule.member {
+                write!(text, "  member={}", serde_json::json!(member)).unwrap();
             }
         }
         PublicEvent::Full(app::Event::Retry {

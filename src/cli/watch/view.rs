@@ -833,9 +833,13 @@ impl Browser {
             return clip(&steps, MUTED, 1);
         }
 
-        let mut lines = match definition.description.as_deref() {
-            Some(text) if !text.trim().is_empty() => clip(frame.locale.phrase(text), MUTED, 1),
-            _ => clip(&actor(frame.locale, s, id, true).name, MUTED, 1),
+        let mut lines = if let Some(agent) = &s.plan.nodes[id].next_agent {
+            clip(&crate::cli::observation::agent_line(agent), BLUE, 1)
+        } else {
+            match definition.description.as_deref() {
+                Some(text) if !text.trim().is_empty() => clip(frame.locale.phrase(text), MUTED, 1),
+                _ => clip(&actor(frame.locale, s, id, true).name, MUTED, 1),
+            }
         };
         let question = s.step_question(id);
         // Git reports commits and trees. They stay in ap inspect.
@@ -1276,7 +1280,9 @@ impl Browser {
                     frame.status.run_id.as_deref().unwrap(),
                 )),
             ),
-            Page::Preview(text, ..) => (tr!(locale, "Preview"), confirm(CONFIRM.0), lines(text)),
+            Page::Preview(text, ..) | Page::Switch(text, ..) => {
+                (tr!(locale, "Preview"), confirm(CONFIRM.0), lines(text))
+            }
             Page::Reading { intake, .. } => {
                 let (work, note) = if intake.preview {
                     (

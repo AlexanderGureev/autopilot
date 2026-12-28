@@ -25,6 +25,7 @@ pub(in crate::simulation) fn run(
     mut sim: Simulation,
     initial: Session,
 ) -> Result<Session, Message> {
+    switch_admission(&sim.run_id)?;
     transfer(&sim.run_id)?;
     dynamic(&sim.run_id)?;
     let list = Session::new(crate::simulation::agents::list_plan("parallel-join", 2)?);
@@ -637,4 +638,92 @@ fn dynamic(run: &str) -> Result<(), Message> {
         },
     )?;
     examples.finish(run).map(|_| ())
+}
+
+fn switch_admission(run: &str) -> Result<(), Message> {
+    use crate::simulation::{site, stopped, switch_to};
+    let plan = super::agent_plan()?;
+    let root = begin(&Session::new(plan), run)?;
+    let place = site(&root.plan, original(&root, "one")?);
+    let mut seen = [false; 4];
+    explore(
+        root,
+        run,
+        4,
+        |s| {
+            let mut events = vec![
+                ("switch".into(), switch_to(s, "one", "claude")),
+                ("pause".into(), Event::Pause),
+                ("stop".into(), Event::Stop),
+                ("resume".into(), Event::Resume),
+                ("wake".into(), Event::Wake),
+            ];
+            for n in 1..=2 {
+                let attempt_id = format!("1:one:{n}");
+                events.push((
+                    format!("admit{n}"),
+                    Event::Admit {
+                        attempt_id: attempt_id.clone(),
+                        site: place.clone(),
+                    },
+                ));
+                events.push((
+                    format!("finish{n}"),
+                    Event::Finished {
+                        attempt_id,
+                        outcome: crate::simulation::queue::ok(),
+                        diagnostics: stopped(),
+                    },
+                ));
+            }
+            (9, events)
+        },
+        |path, _, _, effect, s| {
+            let mut current = "codex";
+            let mut admitted = None;
+            let mut accepted = false;
+            let mut stopped = false;
+            for r in &s.history {
+                match &r.event {
+                    Event::Switch { .. } => current = "claude",
+                    Event::Stop => stopped = true,
+                    Event::Admit { attempt_id, .. } => {
+                        let a = s
+                            .history
+                            .iter()
+                            .flat_map(starts)
+                            .find(|a| &a.attempt_id == attempt_id)
+                            .ok_or("missing dispatch")?;
+                        if a.assignment.provider() != Some(current)
+                            || admitted.replace(attempt_id).is_some()
+                            || stopped
+                        {
+                            return Err("INV-003: admission for a superseded assignment".into());
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(r.changes.get("one"), Some(Status::Succeeded { .. })) {
+                    if accepted
+                        || stopped
+                        || !matches!(&r.event,Event::Finished {attempt_id,..} if Some(attempt_id)==admitted)
+                    {
+                        return Err("INV-005: duplicate or unadmitted success".into());
+                    }
+                    accepted = true;
+                }
+            }
+            seen[0] |= path == ["admit1", "switch", "finish1"] && accepted;
+            seen[1] |= path == ["switch", "wake", "admit2", "finish2"] && accepted;
+            seen[2] |= path == ["switch", "admit1"] && effect == Effect::Rejected;
+            seen[3] |= path == ["admit1", "switch", "stop", "finish1"]
+                && effect == Effect::Recorded
+                && !accepted;
+            Ok(())
+        },
+    )?;
+    if seen != [true; 4] {
+        return Err(format!("missing switched admission witness {seen:?}").into());
+    }
+    Ok(())
 }

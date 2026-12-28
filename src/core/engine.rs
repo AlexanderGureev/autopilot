@@ -28,6 +28,7 @@ impl Mode {
 
 mod replacement;
 mod state;
+mod switch;
 
 use super::model::*;
 use super::ports::{OutputError, validate_outputs};
@@ -38,7 +39,8 @@ use state::*;
 pub(crate) struct State {
     run: Journal,
     nodes: Map<Node>,
-    groups: Map<Vec<String>>,
+    groups: Map<Expansion>,
+    switches: Vec<Switch>,
     // Dynamic members or group preparations from a revoked composition whose
     // attempt is still live or unresolved. Maps node path -> group path.
     retired: Map<String>,
@@ -179,12 +181,12 @@ fn insert_group_release(
 impl State {
     pub(crate) fn effective_plan(&self, base: &Plan) -> Plan {
         if self.groups.is_empty() && self.retired.is_empty() && self.group_trees.is_empty() {
-            return base.clone();
+            return self.project(base.clone());
         }
         let mut plan = base.clone();
         let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
 
-        for (group_id, members) in &self.groups {
+        for (group_id, Expansion { members, .. }) in &self.groups {
             let template = base.nodes[group_id].clone();
             plan.nodes
                 .get_mut(group_id)
@@ -243,7 +245,7 @@ impl State {
                 needs,
             );
         }
-        plan
+        self.project(plan)
     }
 
     pub fn can_admit(&self, action: &Action) -> bool {
@@ -416,7 +418,7 @@ impl State {
         let (group, _) = id.rsplit_once('/')?;
         self.groups
             .get(group)
-            .filter(|members| members.iter().any(|m| m == id))
+            .filter(|group| group.members.iter().any(|m| m == id))
             .map(|_| group)
     }
 
@@ -608,7 +610,10 @@ impl State {
         let Some(cause) = last.cause(bad_ports) else {
             return Status::Failed { reason };
         };
-        let policy = plan.nodes[id].retry_for(&last.action);
+        let policy = match last.action.assignment.provider() {
+            Some(executor) => plan.agent_retry(id, executor),
+            None => plan.nodes[id].retry_for(&last.action).cloned(),
+        };
         let d = &last.receipt.as_ref().unwrap().diagnostics;
         let number = self.automatic_retries(id) + 1;
         let block = if self.mode == Mode::Abandon || last.withdrawal.is_some() {
@@ -939,6 +944,13 @@ impl State {
 
     pub fn redundant(&self, event: &Event) -> Result<bool, Rejection> {
         match event {
+            Event::Switch { rule } => {
+                self.check_edit()?;
+                Ok(!self.closed()
+                    && (self.switches.last() == Some(rule)
+                        || self.switches.is_empty()
+                            && matches!(rule.change, SwitchChange::Reset { .. })))
+            }
             Event::Answer { request_id, answer } => {
                 if let Some(previous) = self.run.decisions.get(request_id) {
                     if answer == previous {
@@ -953,9 +965,19 @@ impl State {
                 outcome,
                 diagnostics,
             } => {
-                let Some(a) = self.attempt(attempt_id).filter(|a| a.released()) else {
+                let Some(a) = self.attempt(attempt_id) else {
                     return Ok(false);
                 };
+                // A switch can settle a reservation while the driver is
+                // publishing the same proof of non-execution.
+                if a.site.is_none() && a.revoked() && matches!(outcome, Outcome::Unstarted { .. }) {
+                    return Ok(a.receipt.as_deref().is_some_and(|saved| {
+                        saved.agrees(outcome) && &saved.diagnostics == diagnostics
+                    }));
+                }
+                if !a.released() {
+                    return Ok(false);
+                }
                 let Some(prior) = a.receipt.as_deref() else {
                     return Ok(false);
                 };
@@ -1786,7 +1808,8 @@ impl State {
                     .as_mut()
                     .unwrap()
                     .members = Some(members.clone());
-                self.groups.insert(id.to_owned(), members);
+                self.groups
+                    .insert(id.to_owned(), Expansion { members, version });
                 return Ok(Some(Status::Active));
             }
             self.inputs(plan, id)?;
@@ -1911,10 +1934,9 @@ impl State {
             .as_ref()
             .filter(|s| Some(s.provider.as_str()) == provider)
             .map(|s| s.id.clone());
-        let recovery = if provider.is_some() && node.context.recover {
-            node.context.evidence.clone()
-        } else {
-            Vec::new()
+        let recovery = match provider {
+            Some(executor) if session.is_none() => self.transcript(&id, executor),
+            _ => Vec::new(),
         };
         let charge =
             work.as_ref().is_none_or(Work::producer) || work.as_ref().is_some_and(Work::resolving);
@@ -2090,6 +2112,34 @@ impl State {
             diagnostics,
             ..
         } = last.receipt.as_deref().unwrap();
+        if let Some(provider) = last.started_agent() {
+            let context = &mut self.nodes.get_mut(&id).unwrap().context;
+            if context
+                .session
+                .as_ref()
+                .is_some_and(|owner| owner.provider != provider)
+            {
+                context.session = None;
+            }
+            if last.revoked() {
+                // A future handover must distinguish possible effects from accepted work.
+                context.evidence.push(Evidence::Attempt {
+                    attempt_id: attempt.into(),
+                    outcome: Box::new(Outcome::Unknown {
+                        message: if last.withdrawal == Some(Withdrawal::Timeout) {
+                            "timed out, result withdrawn"
+                        } else {
+                            "stopped, result withdrawn"
+                        }
+                        .into(),
+                    }),
+                    log: None,
+                    stderr: None,
+                    artifacts: Map::new(),
+                    turn: last.action.turn.clone(),
+                });
+            }
+        }
         if last.revoked() {
             let action = last.action.clone();
             let unresolved = last.unresolved();
@@ -2170,6 +2220,10 @@ impl State {
                 });
                 context.recover = false;
             }
+            // A late confirmed result supersedes the earlier unknown receipt.
+            context.evidence.retain(
+                |e| !matches!(e, Evidence::Attempt { attempt_id, .. } if attempt_id == attempt),
+            );
             context.evidence.push(Evidence::Attempt {
                 attempt_id: attempt.into(),
                 outcome: Box::new(outcome.clone()),
@@ -2455,7 +2509,7 @@ impl State {
             if !self.nodes.contains_key(id) || self.retired.contains_key(id) {
                 continue;
             }
-            if let Some(members) = self.groups.remove(id) {
+            if let Some(Expansion { members, .. }) = self.groups.remove(id) {
                 plan.nodes
                     .get_mut(id)
                     .unwrap()
@@ -3364,6 +3418,9 @@ pub(crate) fn decide(
             return Err(Rejection::Stale);
         }
         _ if previous.closed() => return Err(Rejection::Request("closed run".into())),
+        Event::Switch { rule: change } => {
+            state.switch(&mut effective, change, rule)?;
+        }
         Event::ReviewReplacement { review, .. } => {
             state
                 .request_replacement(plan, review)

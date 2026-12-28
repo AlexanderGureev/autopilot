@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     command_line,
-    observation::{agent_name, package_line, single_line},
+    observation::{agent_name, append_settings, args_warning, package_line, retry, single_line},
 };
 use crate::app::{AgentTask, Condition, Map, Names, Operation, Phase, Plan, Queue, Resolved};
 use crate::locale::{Locale, tr};
@@ -94,61 +94,16 @@ fn task(locale: &Locale, queue: &Queue, index: usize) -> String {
     )
 }
 
-pub(super) fn args_warning(locale: &Locale) -> String {
-    tr!(
-        locale,
-        "The args parameters may widen the agent's permissions."
-    )
-}
-
 pub(super) fn jobs_with_args(plan: &Plan) -> impl Iterator<Item = &str> {
     plan.nodes.iter().filter_map(|(id, step)| {
-        step.settings
+        step.next_agent
+            .as_ref()
+            .map_or(&step.settings, |agent| &agent.settings)
             .args
             .as_ref()
             .filter(|args| !args.is_empty())
             .map(|_| plan.job(id))
     })
-}
-
-// Keep the list readable as JSON, including in the Markdown graph.
-pub(super) fn agent_args(args: &[String]) -> String {
-    let mut text = String::new();
-    for c in serde_json::to_string(args).unwrap().chars() {
-        // Escape markup, line separators and bidirectional controls in the displayed argv.
-        if super::observation::display_control(c) || matches!(c, '<' | '>' | '&') {
-            write!(text, "\\u{:04x}", c as u32).unwrap();
-        } else {
-            text.push(c);
-        }
-    }
-    text
-}
-
-pub(super) fn retry(locale: &Locale, policy: &crate::app::RetryPolicy) -> String {
-    if policy.limit == 0 {
-        return tr!(locale, "retry is off");
-    }
-    let causes = serde_json::to_string(&policy.on).unwrap();
-    let risk = if policy
-        .on
-        .iter()
-        .any(|c| *c != crate::app::RetryCause::Unstarted)
-    {
-        tr!(
-            locale,
-            "After the start external effects and costs may repeat"
-        )
-    } else {
-        tr!(locale, "only before the start")
-    };
-    let limit = tr!(
-        locale,
-        "retry up to {n} time" | "retry up to {n} times",
-        n = policy.limit
-    );
-    let delay = tr!(locale, "{n} s", n = policy.delay_ms.unwrap() / 1000);
-    format!("{limit} · {delay} · {causes} · {risk}")
 }
 
 // How deliveries are accepted and where audits stop the next ones.
@@ -311,28 +266,6 @@ fn header(locale: &Locale, plan: &Plan) -> String {
     text
 }
 
-pub(super) fn agent_details(
-    name: &str,
-    executor: &str,
-    settings: &crate::app::AgentSettings,
-) -> String {
-    let mut text = agent_name(name, executor);
-    append_settings(&mut text, settings);
-    text
-}
-
-fn append_settings(text: &mut String, settings: &crate::app::AgentSettings) {
-    if let Some(model) = &settings.model {
-        write!(text, "  ·  model = {model}").unwrap();
-    }
-    if let Some(effort) = &settings.effort {
-        write!(text, "  ·  effort = {effort}").unwrap();
-    }
-    if let Some(args) = &settings.args {
-        write!(text, "  ·  args = {}", agent_args(args)).unwrap();
-    }
-}
-
 pub(super) fn action(locale: &Locale, operation: &Operation) -> String {
     match operation {
         Operation::Command { argv } => command_line(argv),
@@ -441,7 +374,7 @@ pub(super) fn details(locale: &Locale, plan: &Plan, id: &str) -> Vec<(String, St
             ),
         ));
     }
-    if let Some(policy) = &step.retry {
+    if let Some(policy) = step.next_retry.as_ref().or(step.retry.as_ref()) {
         lines.push((tr!(locale, "Automatic retries"), retry(locale, policy)));
     }
     if let Some(service) = &step.service_retry {

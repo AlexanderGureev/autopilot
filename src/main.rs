@@ -57,10 +57,8 @@ impl app::Catalog {
                 .collect(),
             |key, settings| check_agent(&providers, key, settings),
             development::register,
-            |catalog, plan, queue| {
-                development::configure(catalog, plan, queue)?;
-                catalog.check_assignments(plan)
-            },
+            development::configure,
+            Self::check_assignments,
             development::routes,
         )?;
         catalog.check_sources()?;
@@ -70,10 +68,7 @@ impl app::Catalog {
     pub(crate) fn check_assignments(&self, plan: &app::Plan) -> Result<(), String> {
         let providers = providers();
         self.check_calls(plan, |key, settings| {
-            if let Some(provider) = providers.get(key) {
-                provider.assignment(settings)?;
-            }
-            Ok(())
+            check_assignment(&providers, key, settings)
         })
     }
 }
@@ -520,15 +515,7 @@ fn main() -> ExitCode {
                 },
             json,
         }) if topic == "agents" => project::agents()
-            .and_then(|project| {
-                let providers = providers();
-                project
-                    .check_agents("autopilot.toml", &|key, settings| {
-                        check_agent(&providers, key, settings)
-                    })
-                    .map_err(|e| Error::project(e.into()))?;
-                Ok(project)
-            })
+            .and_then(app::Project::checked_agents)
             .map_err(Failure::from)
             .and_then(|project| {
                 cli::help::agents(spoken, &project, name.as_deref(), json)
@@ -642,6 +629,10 @@ impl Client {
 }
 
 impl Host for Client {
+    fn agents(&self) -> Result<app::Project, Error> {
+        project::agents()
+    }
+
     type Database = storage::Database;
     type Transfer = ();
 
@@ -941,6 +932,32 @@ fn channels() -> app::Map<app::Channel> {
         }),
     );
     channels
+}
+
+impl app::Project {
+    pub(crate) fn checked_agents(self) -> Result<Self, Error> {
+        let providers = providers();
+        self.check_agents("autopilot.toml", &|key, settings| {
+            check_agent(&providers, key, settings)
+        })
+        .map_err(|e| Error::project(e.into()))?;
+        Ok(self)
+    }
+}
+
+impl app::AgentAssignment {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check_assignment(&providers(), &self.executor, &self.settings)
+    }
+}
+
+fn check_assignment(
+    providers: &app::Map<process::Provider>,
+    key: &str,
+    settings: &app::AgentSettings,
+) -> Result<(), String> {
+    check_agent(providers, key, settings)?;
+    providers[key].assignment(settings)
 }
 
 fn check_agent(

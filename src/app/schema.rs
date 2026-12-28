@@ -73,6 +73,7 @@ pub(crate) fn result(command: &str) -> Option<Value> {
         "status" => {
             json!({"anyOf":[generator.subschema_for::<Summary>(),{"const":{"active":false,"state":"absent","attention":[],"cursor":0}}]})
         }
+        "switch" => json!(generator.subschema_for::<super::control::Switched>()),
         "retry" => {
             json!({"anyOf":[generator.subschema_for::<super::control::RetryProposal>(),generator.subschema_for::<QuestionView>(),generator.subschema_for::<Summary>(),generator.subschema_for::<Report>()]})
         }

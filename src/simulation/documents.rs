@@ -1303,6 +1303,8 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
     let mut branch = failure(&agents, failed())?;
     let step = "J1/step";
     let old = branch.retry_proposal("run", step)?;
+    let switch = super::switch_to(&branch, step, "claude");
+    send(&mut branch, switch)?;
     let mut changed = branch.clone();
     send(&mut changed, Event::Resume)?;
     ensure(
@@ -1327,6 +1329,10 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
     replace(&mut branch, &agents)?;
     send(&mut branch, Event::Resume)?;
     send(&mut branch, Event::Wake)?;
+    ensure(
+        branch.state.latest(step).unwrap().assignment.provider() == Some("claude"),
+        "switch did not survive a new generation",
+    )?;
     finish(&mut branch, step, failed())?;
     ensure(
         send(&mut branch, old.event()).is_err()

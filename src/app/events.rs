@@ -333,7 +333,10 @@ impl Session {
                 continue;
             }
             let q = &mut questions[index];
-            if filter.is_some_and(|key| !matches_attempt(r, key, &q.events)) {
+            if filter.is_some_and(|key| {
+                !matches_attempt(r, key, &q.events)
+                    && !self.switched_reservations(index).any(|id| id == key)
+            }) {
                 continue;
             }
             if let Some(t) = &timeline
@@ -542,6 +545,7 @@ impl EventView {
 impl Event {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Switch { .. } => "switch",
             Self::ReviewReplacement { .. } => "reviewReplacement",
             Self::Revise { .. } => "revise",
             Self::Begin { .. } => "begin",

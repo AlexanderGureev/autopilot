@@ -1,6 +1,6 @@
 use super::{
-    observation::{detailed_table, display_control, escaped, table},
-    plan::{acceptance, args_warning, jobs_with_args, names},
+    observation::{agent_line, args_warning, detailed_table, display_control, escaped, table},
+    plan::{acceptance, jobs_with_args, names},
 };
 use crate::app::{
     Job, Origin, Target,
@@ -310,15 +310,23 @@ fn additions(locale: &Locale, text: &mut String, revision: &Revision, reused: &[
                     .get(job)
                     .is_some_and(|a| a.group.iter().any(|j| changed.contains(j.as_str())))
             {
-                if let Some(policy) = &step.retry {
-                    write!(text, "\n{id} · {}", super::plan::retry(locale, policy)).unwrap();
+                if let Some(agent) = plan.agent(id) {
+                    write!(text, "\n{id} · {}", agent_line(&agent)).unwrap();
+                }
+                if let Some(policy) = step.next_retry.as_ref().or(step.retry.as_ref()) {
+                    write!(
+                        text,
+                        "\n{id} · {}",
+                        super::observation::retry(locale, policy)
+                    )
+                    .unwrap();
                 }
                 if let Some(service) = &step.service_retry {
                     write!(
                         text,
                         "\n{id} · {:?} · {}",
                         service.phases,
-                        super::plan::retry(locale, &service.retry)
+                        super::observation::retry(locale, &service.retry)
                     )
                     .unwrap();
                 }
@@ -511,4 +519,103 @@ pub(super) fn revision(locale: &Locale, edit: &Revision) -> String {
     }
     write!(text, "\n\n{}", locale.text(&Message::joined("\n", notes))).unwrap();
     text
+}
+
+pub(super) fn switched(locale: &Locale, decision: &crate::app::control::Switched) -> String {
+    use crate::app::SwitchChange;
+    let rule = &decision.rule;
+    let mut text = if decision.recorded {
+        tr!(locale, "Agent switch recorded")
+    } else {
+        tr!(locale, "No new switch recorded")
+    };
+    text.push_str("\nap switch");
+    let mut rights = false;
+    let mut positional = None;
+    let values = match &rule.change {
+        SwitchChange::Replace { agent, overrides } => {
+            if agent.name.starts_with('-') {
+                positional = Some(&agent.name);
+            } else {
+                write!(text, " {}", agent.name).unwrap();
+            }
+            rights = agent.settings.args.as_ref().is_some_and(|a| !a.is_empty());
+            overrides.as_ref()
+        }
+        SwitchChange::Tune { settings } => Some(&settings.values),
+        SwitchChange::Reset { .. } => {
+            text.push_str(" --reset");
+            None
+        }
+    };
+    for (key, value) in [
+        ("from", rule.scope.from.as_ref()),
+        ("operation", rule.scope.operation.as_ref()),
+        ("step", rule.scope.step.as_ref()),
+        ("model", values.and_then(|s| s.model.as_ref())),
+        ("effort", values.and_then(|s| s.effort.as_ref())),
+    ] {
+        if let Some(v) = value {
+            let separator = if v.starts_with('-') { "=" } else { " " };
+            write!(text, " --{key}{separator}{}", argument(v)).unwrap();
+        }
+    }
+    if let Some(name) = positional {
+        write!(text, " -- {name}").unwrap();
+    }
+    if decision.steps.is_empty() {
+        write!(
+            text,
+            "\n{}",
+            tr!(
+                locale,
+                "No steps change now. The rule applies to future matching calls."
+            )
+        )
+        .unwrap();
+        if let SwitchChange::Replace { agent, .. } = &rule.change {
+            write!(text, "\n{}", agent_line(agent)).unwrap();
+        }
+    }
+    for change in &decision.steps {
+        write!(
+            text,
+            "\n{} · {} → {}",
+            change.node_id,
+            agent_line(&change.before),
+            agent_line(&change.after)
+        )
+        .unwrap();
+        rights |= change
+            .after
+            .settings
+            .args
+            .as_ref()
+            .is_some_and(|args| !args.is_empty());
+        if let Some(policy) = &change.retry {
+            write!(text, " · {}", super::observation::retry(locale, policy)).unwrap();
+        }
+        if let Some(attempt) = &change.active_attempt_id {
+            write!(
+                text,
+                " · {}",
+                tr!(
+                    locale,
+                    "The admitted call {attempt} continues unchanged",
+                    attempt
+                )
+            )
+            .unwrap();
+        }
+        if let Some(next) = &change.next_step {
+            write!(text, "\n  {}", super::observation::hint(next)).unwrap();
+        }
+    }
+    if rights {
+        write!(text, "\n{}", args_warning(locale)).unwrap();
+    }
+    if let Some(next) = &decision.next_step {
+        write!(text, "\n{}", super::observation::hint(next)).unwrap();
+    }
+    super::observation::safe(&text)
 }

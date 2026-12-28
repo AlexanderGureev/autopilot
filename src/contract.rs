@@ -41,23 +41,20 @@ impl ModelSettings {
     pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let settings: Self = serde_path_to_error::deserialize(d).map_err(D::Error::custom)?;
-        Self::validate::<D::Error>(&settings.model, &settings.effort)?;
+        Self::validate(&settings.model, &settings.effort).map_err(D::Error::custom)?;
         Ok(settings)
     }
 
-    fn validate<E: serde::de::Error>(
-        model: &Option<String>,
-        effort: &Option<String>,
-    ) -> Result<(), E> {
+    pub(crate) fn validate(model: &Option<String>, effort: &Option<String>) -> Result<(), String> {
         for (field, value) in [("model", model), ("effort", effort)] {
             let Some(value) = value else { continue };
             if value.is_empty()
                 || value.starts_with('-')
                 || value.chars().any(|c| c.is_whitespace() || c.is_control())
             {
-                return Err(E::custom(format!(
+                return Err(format!(
                     "{field}: expected nonempty string without whitespace, control characters or leading '-'"
-                )));
+                ));
             }
         }
         Ok(())
@@ -95,7 +92,7 @@ impl AgentSettings {
     pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let settings: Self = serde_path_to_error::deserialize(d).map_err(D::Error::custom)?;
-        ModelSettings::validate::<D::Error>(&settings.model, &settings.effort)?;
+        ModelSettings::validate(&settings.model, &settings.effort).map_err(D::Error::custom)?;
         for (index, arg) in settings.args.iter().flatten().enumerate() {
             if arg.contains('\0') {
                 return Err(D::Error::custom(format!(

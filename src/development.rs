@@ -107,6 +107,9 @@ pub(crate) fn register(p: &Project, defs: &mut Map<Definition>) -> Result<Map<Wo
                 msg!("Do the task in a separate worktree"),
                 None,
             );
+            if implementation.settings != Default::default() {
+                def.agent_overrides = Some(implementation.settings.clone());
+            }
             def.operation = p.agent_operation(
                 &implementation.agent,
                 &implementation.settings,
@@ -1028,17 +1031,15 @@ pub(crate) fn assignment(plan: &Plan, id: &str, phase: Option<Phase>) -> Assignm
     let declared = |uses: &str| {
         let def = &plan.definitions[uses];
         let operation = match &def.operation {
-            Operation::Agent {
-                agent,
-                executor,
-                task,
-                ..
-            } => Operation::Agent {
-                agent: agent.clone(),
-                executor: executor.clone(),
-                task: task.clone(),
-                settings: step.settings.clone(),
-            },
+            Operation::Agent { task, .. } if step.agent_call.is_some() => {
+                let agent = plan.agent(id).expect("compiled agent call");
+                Operation::Agent {
+                    agent: agent.name,
+                    executor: agent.executor,
+                    task: task.clone(),
+                    settings: agent.settings,
+                }
+            }
             other => other.clone(),
         };
         let package = def.package.clone();

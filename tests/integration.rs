@@ -341,6 +341,10 @@ fn controls() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("switch") {
+        switch_agent(&Sandbox::new());
+        return switch_programs(&Sandbox::new());
+    }
     if std::env::args().nth(1).as_deref() == Some("gallery") {
         return terminal::gallery();
     }
@@ -529,6 +533,8 @@ fn processes() {
 }
 
 fn managed() {
+    switch_agent(&Sandbox::new());
+    switch_programs(&Sandbox::new());
     delivery::swapped(&Sandbox::new());
     delivery::verify_timeout(&Sandbox::new());
     delivery::lost_receipt(&Sandbox::new());
@@ -3355,4 +3361,383 @@ argv=["/usr/bin/perl","-e","alarm 300; mkdir 'started' or die; until(-e 'go'){se
         status["data"]["notifications"][0]["delivery"]["status"],
         "failed"
     );
+}
+
+fn switch_agent(dir: &Sandbox) {
+    switch_preflight(&Sandbox::new());
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    let program = concat!(
+        include_str!("common/provider.pl"),
+        r#"
+my $raw = do {local $/; <STDIN>};
+my $input = decode_json($raw);
+my $r = $input->{request};
+if (!$codex) {
+    open my $f, ">", "started" or die;
+    print $f "in progress";
+    close $f or die;
+    print STDERR "old-private-stderr\n";
+    print encode_json({type=>"result",session_id=>"old-private-session",permission_denials=>["old-private-denial"],
+        structured_output=>{response=>{status=>"failed",message=>"draft needs a title"}}}),"\n";
+    exit;
+}
+open my $draft, "<", "started" or die;
+die unless <$draft> eq "in progress";
+open my $calls, ">>", "handover" or die;
+print $calls encode_json({argv=>\@ARGV, input=>$input}),"\n";
+close $calls or die;
+if (grep {$_ eq "resume"} @ARGV) {
+    print encode_json({type=>"turn.failed",error=>{code=>"session_not_found"}}),"\n";
+    exit 1;
+}
+my $answer = $r->{answer};
+my $result = $answer ? {status=>"completed",message=>"finished",outputs=>{}} :
+    {status=>"blocked",message=>"title?"};
+print encode_json($_),"\n" for
+   {type=>"thread.started",thread_id=>$answer ? "new-session" : "codex-session"},
+   {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json({response=>$result})}},
+   {type=>"turn.completed"};
+"#
+    );
+    install_provider(dir, "claude", program);
+    let project = r#"version=2
+[execution]
+retry={limit=1,delay="2s",on=["transient"]}
+[agents.writer]
+executor="claude"
+[operations."draft@1"]
+kind="agent"
+agent="writer"
+instruction="write"
+"#;
+    dir.write("autopilot.toml", project);
+    dir.write(
+        "workflows/one.toml",
+        "version=1\n[[nodes]]\nid='write'\nuses='draft@1'",
+    );
+    let first = dir.cli(&["run", "--workflow", "one"], 1);
+    let run = first["runId"].as_str().unwrap();
+    let old = dir.cli(&["retry", "write", "--run", run], 3);
+    let cursor = || dir.cli(&["status", "--run", run], 0)["data"]["cursor"].clone();
+    let version = cursor();
+    dir.write("autopilot.toml",&format!("{project}\n[agents.editor]\nexecutor='codex'\nargs=['--fixture']\nmodel='model-v'\neffort='low'\n"));
+    dir.write("workflows/one.toml", "not a workflow");
+    let switch = [
+        "switch", "editor", "--from", "writer", "--effort", "high", "--run", run,
+    ];
+    let preview = [&switch[..], &["--dry-run"]].concat();
+    for args in [&switch[..], preview.as_slice()] {
+        assert_eq!(dir.cli(args, 1)["error"]["code"], "missing_tool");
+    }
+    install_provider(dir, "codex", program);
+    let text = dir.start(&preview).wait(0);
+    for word in [
+        "writer",
+        "editor",
+        "--fixture",
+        "high",
+        "permissions",
+        "retry",
+        "retry is off",
+    ] {
+        assert!(text.contains(word), "{text}");
+    }
+    let schema = dir.cli(&["get", "switch"], 0)["data"]["resultSchema"].take();
+    let mut before = dir.cli(&preview, 0);
+    validate(&schema, &before);
+    assert_eq!(before["data"]["recorded"], false);
+    assert_eq!(before["data"]["steps"][0]["nextRetry"], json!({"limit":0}));
+    assert_eq!(cursor(), version);
+    let saved = dir.cli(&switch, 0);
+    validate(&schema, &saved);
+    before["data"]["recorded"] = json!(true);
+    assert_eq!(saved, before);
+    assert!(!dir.root.path().join("handover").exists());
+    let repeat = dir.cli(&switch, 0);
+    assert_eq!(repeat["data"]["recorded"], false);
+    assert_eq!(cursor(), version.as_u64().unwrap() + 1);
+    let stale = dir.cli(
+        &[
+            "retry",
+            "write",
+            "--run",
+            run,
+            "--confirm",
+            old["data"]["confirmation"].as_str().unwrap(),
+        ],
+        2,
+    );
+    assert_eq!(stale["error"]["code"], "version_conflict");
+    let new = dir.cli(&["retry", "write", "--run", run], 3);
+    retry_schema(dir, &new);
+    let assignment = &saved["data"]["steps"][0]["after"];
+    assert_eq!(new["data"]["executor"], "claude");
+    assert_eq!(&new["data"]["nextAgent"], assignment);
+    let text = dir.start(&["retry", "write", "--run", run]).wait(3);
+    assert!(
+        text.contains("writer (claude)")
+            && text.contains("editor (codex)")
+            && text.contains("high"),
+        "{text}"
+    );
+    let step = dir.cli(&["inspect", "write", "--run", run], 0);
+    validate(
+        &dir.cli(&["get", "inspect"], 0)["data"]["resultSchema"],
+        &step,
+    );
+    assert_eq!(&step["data"]["nodes"]["write"]["nextAgent"], assignment);
+    let blocked = retry(dir, run, "write", 3);
+    let question = blocked["data"]["status"]["attention"][0]["requestId"]
+        .as_str()
+        .unwrap();
+    dir.write("autopilot.toml", project);
+    dir.cli(
+        &["answer", question, "--run", run, "--text", "approved title"],
+        0,
+    );
+    let result = dir.cli(&["resume", "--run", run], 0);
+    let calls: Vec<Value> = fs::read_to_string(dir.root.path().join("handover"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for (i, call) in calls.iter().enumerate() {
+        let argv = call["argv"].as_array().unwrap();
+        assert_eq!(argv.contains(&json!("resume")), i == 1);
+        assert!(
+            argv.contains(&json!("--fixture"))
+                && argv.contains(&json!("model_reasoning_effort=\"high\""))
+        );
+        let input = &call["input"];
+        assert!(
+            !input.to_string().contains("old-private-")
+                && !input.to_string().contains("/attempts/")
+        );
+        if i != 1 {
+            assert!(
+                input["recovery"]
+                    .to_string()
+                    .contains("draft needs a title"),
+                "{call}"
+            );
+        }
+        if i == 2 {
+            assert_eq!(input["request"]["answer"], "approved title");
+            assert!(input["recovery"].to_string().contains("title?"));
+        }
+    }
+    assert_eq!(result["data"]["status"]["state"], "succeeded");
+    dir.cli(&switch, 2);
+}
+
+fn switch_programs(dir: &Sandbox) {
+    let project = "version=2\n[execution]\nqueueWorkspace='local'\n[agents.old]\nexecutor='agy'\nmodel='A'\n[agents.new]\nexecutor='claude'\n[operations.'draft@1']\nkind='agent'\nagent='old'\ninstruction='write'\n";
+    dir.write("autopilot.toml", project);
+    dir.write(
+        "workflows/one.toml",
+        "version=1\n[[nodes]]\nid='write'\nuses='draft@1'",
+    );
+    let add = ["add", "--workflow", "one"];
+    dir.cli(&["add", "--workflow", "one", "--dry-run"], 0);
+    let run = dir.cli(&add, 0)["runId"].as_str().unwrap().to_owned();
+    dir.cli(&add, 0);
+    let cursor = || dir.cli(&["status", "--run", &run], 0)["data"]["cursor"].clone();
+    let v = cursor();
+    for args in [
+        &["switch", "new"][..],
+        &["switch", "--step", "J1"],
+        &["switch", "unknown", "--step", "J1"],
+        &["switch", "--reset", "new", "--step", "J1"],
+        &["switch", "--reset", "--from", "unknown"],
+        &["switch", "--reset", "--step", "J1", "--effort", "high"],
+        &["switch", "--reset", "--step", "J3"],
+        &["switch", "--reset", "--operation", "bad@1"],
+        &["switch", "--step", "J1", "--model", "bad value"],
+        &[
+            "switch",
+            "--operation",
+            "draft@1",
+            "--step",
+            "J1",
+            "--reset",
+        ],
+        &["switch", "new", "--from", "old", "--args", "extra"],
+    ] {
+        dir.cli(args, 2);
+    }
+    dir.cli(&["switch", "new", "--from", "new"], 1);
+    assert_eq!(cursor(), v);
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    let provider = concat!(
+        include_str!("common/provider.pl"),
+        r#"
+my $q=decode_json(do {local $/;<STDIN>})->{request};
+print encode_json({type=>"result",session_id=>$q->{attemptId},structured_output=>{status=>"blocked",message=>"ok?"}}),"\n";
+"#
+    );
+    install_provider(dir, "claude", provider);
+    install_provider(dir, "agy", provider);
+    let warning = || dir.start(&["plan"]).streams(0).1;
+    let changed = project.replace("model='A'", "model='B'");
+    dir.write(
+        "autopilot.toml",
+        &format!("{project}\n[agents.unused]\nexecutor='codex'"),
+    );
+    assert!(warning().is_empty());
+    dir.write("autopilot.toml", &changed);
+    let note = warning();
+    assert!(
+        note.contains("ap switch old --from old") && !note.contains("cancel"),
+        "{note}"
+    );
+    dir.cli(&["switch", "old", "--from", "old", "--model", "C"], 0);
+    assert!(warning().is_empty());
+    dir.write(
+        "autopilot.toml",
+        &format!("{changed}\n[packages.bad]\nrev=42\n"),
+    );
+    dir.cli(
+        &["switch", "--from", "old", "--effort", "max", "--dry-run"],
+        0,
+    );
+    let tune = dir.cli(&["switch", "--from", "old", "--effort", "max"], 0);
+    dir.write("autopilot.toml", &changed);
+    dir.write(
+        "autopilot.toml",
+        &changed.replace("[agents.old]\nexecutor='agy'\nmodel='B'\n", ""),
+    );
+    assert!(warning().is_empty());
+    let reset = dir.cli(&["switch", "--reset", "--step", "J1"], 0);
+    assert_eq!(reset["data"]["steps"][0]["after"]["model"], "A");
+    dir.write("autopilot.toml", &changed);
+    let replace = dir.cli(&["switch", "new", "--step", "J1"], 0);
+    let schema = dir.cli(&["get", "switch"], 0);
+    for change in [&tune, &reset, &replace] {
+        validate(&schema["data"]["resultSchema"], change);
+    }
+    assert_eq!(
+        tune["data"]["change"],
+        json!({"settings":{"agent":"old","effort":"max"}})
+    );
+    assert_eq!(reset["data"]["change"], json!({"reset":true}));
+    let events = dir.start(&["events", "--run", &run, "--json"]).wait(0);
+    let schema = dir.cli(&["get", "events"], 0);
+    let mut changes = Vec::new();
+    for line in events.lines() {
+        let r: Value = serde_json::from_str(line).unwrap();
+        validate(&schema["data"]["resultSchema"], &r);
+        if r["data"]["event"]["type"] == "switch" {
+            changes.push(r["data"]["event"].clone());
+        }
+    }
+    assert_eq!(changes.len(), 4);
+    for (event, reply) in changes[1..].iter().zip([&tune, &reset, &replace]) {
+        for field in ["scope", "change"] {
+            assert_eq!(event[field], reply["data"][field]);
+        }
+    }
+    fs::remove_file(dir.root.path().join("no-tools/agy")).unwrap();
+    assert_eq!(dir.cli(&["run"], 1)["error"]["code"], "missing_tool");
+    dir.cli(&["switch", "new", "--step", "J2"], 0);
+    let plan = dir.cli(&["plan"], 0);
+    validate(&dir.cli(&["get", "plan"], 0)["data"]["resultSchema"], &plan);
+    assert!(
+        dir.start(&["inspect", "J2"])
+            .wait(0)
+            .contains("new (claude)")
+    );
+    assert_eq!(
+        plan["data"]["nodes"]["J2/write"]["nextAgent"]["name"],
+        "new"
+    );
+    dir.write(
+        "autopilot.toml",
+        &changed.replace("[agents.new]\nexecutor='claude'\n", ""),
+    );
+    assert!(warning().is_empty());
+    dir.cli(&["run"], 3);
+    let before = cursor();
+    dir.cli(&["add", "--workflow", "one", "--dry-run"], 0);
+    assert_eq!(dir.cli(&add, 1)["error"]["code"], "missing_tool");
+    assert_eq!(cursor(), before);
+    assert_eq!(
+        dir.cli(&["queue"], 0)["data"]["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    install_provider(dir, "agy", provider);
+    terminal::switch(dir, &run);
+}
+
+// A new job needs the programs of open assignments, including the individual
+// agents of expanded lists. A completed job no longer owns any runnable calls.
+fn switch_preflight(dir: &Sandbox) {
+    fs::create_dir(dir.root.path().join("no-tools")).unwrap();
+    dir.write(
+        "autopilot.toml",
+        r#"version=2
+[execution]
+queueWorkspace="local"
+[agents.first]
+executor="claude"
+[agents.group]
+executor="codex"
+[agents.member]
+executor="agy"
+[operations.'one@1']
+kind="agent"
+agent="first"
+instruction="one"
+[operations.'list@1']
+kind="external"
+argv=["/usr/bin/perl","-e","local $/; my $r=<STDIN>; print $ARGV[0]",'{"status":"completed","message":"list","outputs":{"items":["a","b"]}}']
+outputs.items={type="array",items={type="string"}}
+[operations.'work@1']
+kind="agent"
+agent="group"
+instruction="read"
+inputs.item={type="string"}
+"#,
+    );
+    dir.write(
+        "workflows/first.toml",
+        "version=1\n[[nodes]]\nid='first'\nuses='one@1'",
+    );
+    dir.write("workflows/list.toml","version=1\n[[nodes]]\nid='list'\nuses='list@1'\n[[nodes]]\nid='read'\nuses='work@1'\nforeach={from='list.items',as='item'}");
+    dir.write(
+        "workflows/more.toml",
+        "version=1\n[[nodes]]\nid='more'\nuses='work@1'\ninputs.item={value='c'}",
+    );
+    let program = concat!(
+        include_str!("common/provider.pl"),
+        r#"
+my $q=decode_json(do {local $/;<STDIN>})->{request};
+my $id=$q->{attemptId};
+if ($codex) {
+    my $result={response=>{status=>"blocked",message=>"ready?"}};
+    print encode_json($_),"\n" for {type=>"thread.started",thread_id=>$id},
+        {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($result)}},
+        {type=>"turn.completed"};
+} else {
+    print encode_json({type=>"result",session_id=>$id,structured_output=>{status=>"completed",message=>"done",outputs=>{}}}),"\n";
+}
+"#
+    );
+    for name in ["claude", "codex", "agy"] {
+        install_provider(dir, name, program);
+    }
+    for name in ["first", "list"] {
+        dir.cli(&["add", "--workflow", name], 0);
+    }
+    dir.cli(&["run"], 3);
+    dir.cli(&["switch", "member", "--step", "J2/read/0"], 0);
+    let more = ["add", "--workflow", "more"];
+    fs::remove_file(dir.root.path().join("no-tools/agy")).unwrap();
+    assert_eq!(dir.cli(&more, 1)["error"]["code"], "missing_tool");
+    install_provider(dir, "agy", program);
+    fs::remove_file(dir.root.path().join("no-tools/claude")).unwrap();
+    dir.cli(&more, 0);
 }

@@ -1163,6 +1163,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, Message> {
         "[agents.arch]\nexecutor='codex'\nargs=['--arch']\n[operations.'project.arch-review@1']\nkind='agent'\nagent='arch'",
     );
     let c = Catalog::read(&project, &files)?;
+    switched_repair(&c, seed)?;
     let mut retry = begin(&c, heavy())?;
     let auto_retry = seed == 42;
     let chosen = "J1/architecture";
@@ -2316,6 +2317,7 @@ fn rejected_commit(seed: u64) -> Result<(), Message> {
 }
 
 pub(super) fn candidates(seed: u64) -> Result<Session, Message> {
+    switch_resolver(seed)?;
     stopped_integration(seed)?;
     rejected_commit(seed)?;
     let mut last = None;
@@ -4204,6 +4206,14 @@ fn emptied(seed: u64) -> Result<(), Message> {
 
 pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
     emptied(seed)?;
+    let project = PROJECT.replace(
+        "[agents.claude]",
+        "[agents.claude]\nargs=['--additional-permissions']",
+    );
+    let custom = Catalog::read(&project, &workflows())?;
+    let mut queue = empty(&custom);
+    select(&mut queue, &custom, add(&["010", "009a", "abcd0001"]))?;
+    clients::confirm_agents(&queue, &inventory(), add(&["abcd0002"]))?;
 
     // The first job is being integrated. The candidate of the second one waits
     // for it, even though its cleanup is also waiting for the call.
@@ -5524,5 +5534,193 @@ inputs.topic={value="before"}
             "sibling reply changed blocked assignment",
         )?;
     }
+    s.replay()
+}
+
+fn switch_series(seed: u64) -> Result<(), Message> {
+    let c = catalog()?;
+    let mut s = begin(&c, add(&["010", "009a", "abcd0001", "abcd0002"]))?;
+    prepare(&mut s, "J1", None)?;
+    deliveries(&s, &["J1"])?;
+    let accepted = s.state.status("J1/deliver").cloned();
+    for job in ["J2", "J3"] {
+        prepare(&mut s, job, Some(Author))?;
+    }
+    for id in ["J2/impl", "J3/impl"] {
+        let a = s.state.latest(id).unwrap().clone();
+        finish(&mut s, &a, failed())?;
+    }
+    let stale = s.retry_proposal("run", "J3/impl")?;
+    send(&mut s, Event::Resume)?;
+    let request_id = s
+        .state
+        .requests()
+        .values()
+        .find(|q| q.job_id == "J2")
+        .unwrap()
+        .request_id
+        .clone();
+    send(
+        &mut s,
+        Event::Answer {
+            request_id,
+            answer: Answer::Approve,
+        },
+    )?;
+    let rule = crate::app::control::SwitchRequest {
+        agent: Some("claude".into()),
+        scope: crate::app::SwitchScope {
+            from: Some("codex".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    clients::switch(&mut s, None, rule)?;
+    ensure(
+        send(&mut s, stale.event()).is_err(),
+        "old retry after switch",
+    )?;
+    select(&mut s, &c, add(&["012"]))?;
+    reply(&mut s, "J3", Answer::Approve)?;
+    settle(&mut s, seed)?;
+    let authors = actions(&s, Author);
+    let accepted_jobs = acceptances(&s)?;
+    ensure(
+        s.exit_code() == 0
+            && accepted_jobs.len() == 5
+            && s.state.status("J1/deliver") == accepted.as_ref()
+            && authors.len() == 7
+            && authors
+                .iter()
+                .filter(|a| a.assignment.provider() == Some("claude"))
+                .map(|a| a.job_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                == ["J2", "J3", "J4", "J5"].into_iter().collect()
+            && actions(&s, Execute)
+                .iter()
+                .any(|a| a.node_id == "M1-1/audit" && a.assignment.provider() == Some("claude")),
+        "switch changed a base, lost a consent or skipped pending work",
+    )?;
+    let fresh = begin(&c, add(&["010"]))?;
+    ensure(
+        fresh.plan.agent("J1/impl").unwrap().name == "codex",
+        "switch escaped the run",
+    )?;
+    s.replay()
+}
+
+fn switch_resolver(seed: u64) -> Result<(), Message> {
+    let project = PROJECT.replace(
+        "maxParallel = 2",
+        "maxParallel = 2\nretry={limit=1,delay='1s',on=['transient']}",
+    );
+    let c = Catalog::read(&project, &workflows())?;
+    let mut s = begin(&c, add(&["010"]))?;
+    prepare(&mut s, "J1", Some(Integrate))?;
+    let id = "J1/candidate";
+    let a = s.state.latest(id).unwrap();
+    let event = finished(
+        a,
+        fact(Fact::MergeConflict {
+            paths: vec!["file".into()],
+            message: "fix".into(),
+            dependency: false,
+        }),
+    );
+    s.apply(&mut Memory::snapshot(&s).journal(), "run", event, 1)?;
+    let pending = s.state.reservation().ok_or("expected preparation")?.clone();
+    ensure(
+        pending.work.as_ref().unwrap().phase == PrepareResolve,
+        "wrong phase",
+    )?;
+    let rule = crate::app::control::SwitchRequest {
+        agent: Some("claude".into()),
+        scope: crate::app::SwitchScope {
+            operation: Some("project.resolve@1".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    clients::switch(&mut s, None, rule)?;
+    ensure(
+        s.state.pending(&pending.attempt_id) && s.plan.nodes[id].next_retry.is_none(),
+        "switch revoked Git preparation or changed service retry",
+    )?;
+    send(&mut s, Event::Wake)?;
+    prepare(&mut s, "J1", Some(Resolve))?;
+    let first = s.state.latest(id).unwrap().clone();
+    ensure(
+        first.assignment.provider() == Some("claude"),
+        "wrong resolver",
+    )?;
+    let mut event = finished(&first, failed());
+    if let Event::Finished { diagnostics, .. } = &mut event {
+        diagnostics.program_start = Some(crate::app::ProgramStart::Confirmed);
+        diagnostics.agent_fact = Some(crate::app::AgentFact::Transient { status: 429 });
+    }
+    send(&mut s, event)?;
+    ensure(
+        s.state.automatic(id).is_none() && s.retry_proposal("run", id).is_err(),
+        "Resolve acquired an ordinary retry",
+    )?;
+    let switch = super::switch_to(&s, id, "codex");
+    send(&mut s, switch)?;
+    send(&mut s, Event::Resume)?;
+    answer(&mut s, Answer::Approve)?;
+    let next = s.state.latest(id).unwrap();
+    ensure(
+        next.work == first.work
+            && next.assignment.provider() == Some("codex")
+            && next.session.is_none()
+            && next.retry.is_some(),
+        "resolver lost work or consent",
+    )?;
+    drive(&mut s, seed, |s, a, p| {
+        Some(if p == Recheck && actions(s, Recheck).len() == 1 {
+            failed()
+        } else {
+            automatic(s, a)
+        })
+    })?;
+    let repairs = actions(&s, Resolve);
+    ensure(
+        repairs.len() == 3
+            && repairs[2]
+                .work
+                .as_ref()
+                .unwrap()
+                .detail
+                .contains("stderr diagnostic"),
+        "Recheck feedback missing from resolution",
+    )?;
+    s.replay()
+}
+
+fn switched_repair(c: &Catalog, seed: u64) -> Result<(), Message> {
+    let mut s = begin(c, heavy())?;
+    prepare(&mut s, "J1", Some(Author))?;
+    let author = s.state.latest("J1/impl").unwrap();
+    let mut event = finished(author, ok());
+    if let Event::Finished { diagnostics, .. } = &mut event {
+        diagnostics.stderr = "private author".into();
+    }
+    send(&mut s, event)?;
+    prepare(&mut s, "J1", Some(Verify))?;
+    let switch = super::switch_to(&s, "J1/impl", "claude");
+    send(&mut s, switch)?;
+    let a = s.state.latest("J1/verify").unwrap().clone();
+    finish(&mut s, &a, failed())?;
+    prepare(&mut s, "J1", Some(Author))?;
+    let author = s.state.latest("J1/impl").unwrap();
+    let packet = json!(author).to_string();
+    ensure(
+        author.session.is_none()
+            && author.assignment.provider() == Some("claude")
+            && matches!(author.turn, Turn::Repair { .. })
+            && packet.contains("stderr diagnostic")
+            && !packet.contains("private author"),
+        "wrong Verify feedback or leaked provider diagnostics",
+    )?;
+    settle(&mut s, seed)?;
     s.replay()
 }

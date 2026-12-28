@@ -397,6 +397,7 @@ fn writers(seed: u64) -> Result<(), Message> {
 }
 
 pub(in crate::simulation) fn run(seed: u64) -> Result<Session, Message> {
+    super::switch_series(seed)?;
     compilation(seed)?;
     writers(seed)?;
     returns(seed)?;

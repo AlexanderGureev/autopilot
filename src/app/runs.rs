@@ -176,6 +176,7 @@ pub(crate) enum Use {
     Cancel { clean: bool },
     Preview,
     RetryPreview,
+    Switch { preview: bool },
     Edit,
     Create,
     Start,
@@ -209,7 +210,10 @@ pub(crate) fn select(entries: &[Entry], request: &Selection, usage: Use) -> Resu
     let entry = locate(entries, request)?;
     if let Some(entry) = entry {
         if !entry.closed
-            || matches!(usage, Use::Read | Use::Control | Use::RetryPreview)
+            || matches!(
+                usage,
+                Use::Read | Use::Control | Use::RetryPreview | Use::Switch { .. }
+            )
             || matches!((usage, request), (Use::Cancel { .. }, Selection::Id(_)))
         {
             return Ok(Route::Saved(entry));
@@ -244,19 +248,6 @@ impl Entry {
 }
 
 impl super::Catalog {
-    fn agent<'a>(&'a self, uses: &'a str) -> Option<(&'a str, &'a str)> {
-        let name = self
-            .definitions
-            .get(uses)?
-            .role
-            .and_then(|role| role.agent(self.config.integration.as_ref()))
-            .unwrap_or(uses);
-        let super::Operation::Agent { executor, .. } = &self.definitions[name].operation else {
-            return None;
-        };
-        Some((name, executor))
-    }
-
     // Only the chosen plan has to supply a complete combination. In
     // particular, an operation may leave the model to individual callers.
     pub(crate) fn check_calls(
@@ -265,15 +256,13 @@ impl super::Catalog {
         check: impl Fn(&str, &super::AgentSettings) -> Result<(), String>,
     ) -> Result<(), String> {
         for (id, step) in &plan.nodes {
-            if step.internal_to.is_some()
-                || step.foreach.as_ref().is_some_and(|g| g.members.is_some())
-            {
-                continue;
-            }
-            let Some((uses, executor)) = self.agent(&step.uses) else {
+            let Some(call) = &step.agent_call else {
                 continue;
             };
-            if let Err(e) = check(executor, &step.settings) {
+            let agent = plan.agent(id).unwrap();
+            let uses = &call.operation;
+            let executor = &agent.executor;
+            if let Err(e) = check(executor, &agent.settings) {
                 let declaration = step
                     .parent
                     .as_ref()
@@ -299,7 +288,10 @@ impl super::Catalog {
                 .next()
                 .unwrap();
                 let inherited = self.graphs[workflow].source.nodes.iter().any(|n| {
-                    n.id == node && n.settings.effort.is_none() && step.settings.effort.is_some()
+                    n.id == node
+                        && n.settings.effort.is_none()
+                        && step.settings.effort.is_some()
+                        && step.next_agent.is_none()
                 });
                 let origin = if inherited {
                     format!(" (effort from {uses})")
@@ -469,6 +461,7 @@ fn program<'a>(
 
 pub(crate) fn preflight(
     plan: &Plan,
+    session: &Session,
     packages_root: Option<&Path>,
     run_id: Option<&str>,
     provider: impl Fn(&str) -> Option<&'static str>,
@@ -476,14 +469,23 @@ pub(crate) fn preflight(
     let git = plan.queue.as_ref().is_some_and(|q| q.target.is_some());
     let default_vendor = Path::new(&plan.workspace).join(super::packages::VENDOR_DIR);
     let pkg_root = packages_root.unwrap_or(&default_vendor);
-    let mut checked = super::Names::new();
-    for id in plan.nodes.keys().filter(|id| {
-        !plan.is_call(id)
-            || plan.nodes[*id]
-                .foreach
-                .as_ref()
-                .is_some_and(|g| g.members.is_none())
-    }) {
+    let mut checked = std::collections::BTreeSet::new();
+    let planned = plan
+        .nodes
+        .keys()
+        .filter(|id| {
+            !plan.is_call(id)
+                || plan.nodes[*id]
+                    .foreach
+                    .as_ref()
+                    .is_some_and(|g| g.members.is_none())
+        })
+        .map(|id| (plan, id));
+    let members = session
+        .state
+        .retained_members(&session.plan, plan)
+        .map(|id| (&session.plan, id));
+    for (plan, id) in planned.chain(members) {
         let route = plan.queue.as_ref().and_then(|q| q.routes.get(id));
         let phases = route
             .into_iter()
@@ -493,7 +495,19 @@ pub(crate) fn preflight(
             .chain(route.is_none().then_some(None));
         for phase in phases {
             let action = plan.assignment(id, phase);
-            if !action.operation.is_program() || !checked.insert(action.uses.clone()) {
+            let complete = action.provider().is_some()
+                && plan.queue.is_some()
+                && matches!(
+                    session.state.status(plan.job(id)),
+                    Some(super::Status::Succeeded { .. })
+                );
+            if !action.operation.is_program()
+                || !checked.insert((
+                    action.uses.clone(),
+                    action.provider().map(str::to_owned),
+                    complete,
+                ))
+            {
                 continue;
             }
 
@@ -519,7 +533,7 @@ pub(crate) fn preflight(
                     }
                     dir
                 };
-                if action.operation.reusable() {
+                if complete || action.operation.reusable() {
                     continue;
                 }
                 let root = if action.provider().is_none() && relative(program) {
@@ -531,7 +545,7 @@ pub(crate) fn preflight(
                     .map_err(|e| Error::MissingTool(e.into()))?;
                 continue;
             }
-            if action.operation.reusable() || git && relative(program) {
+            if complete || action.operation.reusable() || git && relative(program) {
                 continue;
             }
             executable(&plan.workspace, &action.uses, program)

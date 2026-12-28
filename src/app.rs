@@ -127,13 +127,13 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) use crate::core::{
-    Action, AgentFact, AgentSettings, Answer, Assignment, Binding, Catalog, Condition, Contract,
-    Counts, Diagnostics, Document, Edit, Edition, Event, Fact, GitScheme, Import, InputSchema,
-    Intent, Job, Launch, Location, Map, Material, Names, Operation, Origin, Outcome,
-    PackageBinding, PackageInfo, PackageRev, PackageSources, Phase, Plan, ProgramStart, Project,
-    Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause, RetryPolicy, Site, Source, Sources,
-    Status, Target, Task as AgentTask, Turn, Values, Work, Workflow, is_commit_oid,
-    validate_git_url,
+    Action, AgentAssignment, AgentFact, AgentSettings, AgentTuning, Answer, Assignment, Binding,
+    Catalog, Condition, Contract, Counts, Diagnostics, Document, Edit, Edition, Event, Fact,
+    GitScheme, Import, InputSchema, Intent, Job, Launch, Location, Map, Material, ModelSettings,
+    Names, Operation, Origin, Outcome, PackageBinding, PackageInfo, PackageRev, PackageSources,
+    Phase, Plan, ProgramStart, Project, Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause,
+    RetryPolicy, Site, Source, Sources, Status, Switch, SwitchChange, SwitchScope, Target,
+    Task as AgentTask, Turn, Values, Work, Workflow, is_commit_oid, validate_git_url,
 };
 
 pub(crate) trait Recovery {
@@ -569,16 +569,11 @@ impl Session {
         attempt_id: String,
         now: u64,
     ) -> Result<(), Error> {
+        let (outcome, diagnostics) = Outcome::withdrawn_reservation();
         let fact = Event::Reconciled {
             attempt_id,
-            outcome: Outcome::Unstarted {
-                message: "withdrawn before admission".into(),
-                temporary: false,
-            },
-            diagnostics: Diagnostics {
-                program_start: Some(ProgramStart::NotStarted),
-                ..Default::default()
-            },
+            outcome,
+            diagnostics,
         };
         self.apply(db, id, fact, now)
     }
@@ -671,6 +666,7 @@ impl Session {
                         && !matches!(
                             event,
                             Event::Retry { .. }
+                                | Event::Switch { .. }
                                 | Event::Revise { .. }
                                 | Event::ReviewReplacement { .. }
                                 | Event::Begin { .. }
@@ -895,6 +891,7 @@ impl Session {
                         }
                         | Event::Resume
                         | Event::Retry { .. }
+                        | Event::Switch { .. }
                         | Event::Revise { .. }
                 )
             });

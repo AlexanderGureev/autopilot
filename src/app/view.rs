@@ -506,6 +506,11 @@ impl Attempt<'_> {
             timeout_ms: action.timeout_ms,
             stop_reason: if self.expired {
                 Some("attempt_timeout".into())
+            } else if self
+                .result
+                .is_some_and(|r| matches!(r.record.event, Event::Switch { .. }))
+            {
+                Some("switch".into())
             } else if self.result.is_some_and(|r| r.withdrawn) {
                 Some("stopped".into())
             } else {
@@ -527,7 +532,7 @@ impl Attempt<'_> {
     }
 }
 
-fn args<const N: usize>(words: [&str; N]) -> Vec<String> {
+pub(super) fn args<const N: usize>(words: [&str; N]) -> Vec<String> {
     words.map(String::from).into()
 }
 pub(crate) fn attempt_args(run: &str, id: &str) -> Vec<String> {
@@ -538,7 +543,7 @@ pub(crate) fn inspect_args(run: &str, key: &str) -> Vec<String> {
     step_args("inspect", run, key)
 }
 
-fn step_args(command: &str, run: &str, key: &str) -> Vec<String> {
+pub(super) fn step_args(command: &str, run: &str, key: &str) -> Vec<String> {
     if key.starts_with('-') {
         args([command, "--run", run, "--json", "--", key])
     } else {

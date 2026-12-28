@@ -96,6 +96,7 @@ pub(crate) fn execute(
             | Control::Pause { .. }
             | Control::Stop { .. }
             | Control::Cancel { .. }
+            | Control::Switch { .. }
             | Control::Retry { .. }
             | Control::Resume { .. },
         )
@@ -212,6 +213,10 @@ pub(crate) fn execute(
                 Value::String(super::answer(locale, &request, id, result, false))
             }
         }
+        Reply::Switched(result) if !machine => {
+            Value::String(super::changes::switched(locale, &result))
+        }
+        Reply::Switched(result) => json!(result),
         Reply::Edited(r) if !machine => Value::String(super::changes::revision(locale, &r)),
         Reply::Edited(r) => json!(r),
         Reply::Report(code, data) => {

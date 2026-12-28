@@ -1,5 +1,5 @@
 pub(crate) use crate::contract::{
-    AgentSettings, Counts, Edition, Fact, Phase, Proof, Role, Submission, Work,
+    AgentSettings, Counts, Edition, Fact, ModelSettings, Phase, Proof, Role, Submission, Work,
 };
 use std::collections::BTreeSet;
 
@@ -124,6 +124,63 @@ impl PackageSources {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct AgentAssignment {
+    pub name: String,
+    pub executor: String,
+    #[serde(flatten)]
+    pub settings: AgentSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwitchScope {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum SwitchChange {
+    Replace {
+        agent: AgentAssignment,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        overrides: Option<ModelSettings>,
+    },
+    Tune {
+        settings: AgentTuning,
+    },
+    Reset {
+        #[schemars(extend("const" = true))]
+        reset: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct AgentTuning {
+    pub agent: String,
+    #[serde(flatten)]
+    pub values: ModelSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Membership {
+    pub generation: Option<usize>,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Switch {
+    pub scope: SwitchScope,
+    pub change: SwitchChange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<Membership>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<Queue>,
@@ -143,6 +200,18 @@ pub(crate) struct Plan {
     pub resources: Map<usize>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub packages: Map<PackageInfo>,
+    #[serde(
+        rename = "agentOperations",
+        default,
+        skip_serializing_if = "Map::is_empty"
+    )]
+    pub agent_operations: Map<String>,
+    #[serde(
+        rename = "retryCapabilities",
+        default,
+        skip_serializing_if = "Map::is_empty"
+    )]
+    pub retry_capabilities: Map<Vec<RetryCause>>,
     pub definitions: Map<Definition>,
     pub nodes: Map<Step>,
     pub reviews: Map<Review>,
@@ -282,14 +351,33 @@ pub(crate) fn member_step(group_id: &str, template: &Step, index: usize) -> Step
         parent: Some(group_id.to_owned()),
         uses: template.uses.clone(),
         settings: template.settings.clone(),
+        agent_call: template.agent_call.clone(),
+        next_agent: template.next_agent.clone(),
+        next_retry: template.next_retry.clone(),
         inputs,
         resources: template.resources.clone(),
         ..Default::default()
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentCall {
+    pub operation: String,
+    #[serde(flatten)]
+    pub overrides: ModelSettings,
+    pub inherit_retry: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 pub(crate) struct Step {
+    #[serde(rename = "agentCall", skip_serializing_if = "Option::is_none")]
+    pub agent_call: Option<Box<AgentCall>>,
+    // Only populated in a view of an open run, never in the pinned plan.
+    #[serde(rename = "nextAgent", skip_serializing_if = "Option::is_none")]
+    pub next_agent: Option<Box<AgentAssignment>>,
+    #[serde(rename = "nextRetry", skip_serializing_if = "Option::is_none")]
+    pub next_retry: Option<RetryPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreach: Option<Group>,
     #[serde(rename = "internalTo", skip_serializing_if = "Option::is_none")]
@@ -328,6 +416,8 @@ pub(crate) struct Step {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Definition {
+    #[serde(rename = "agentOverrides", skip_serializing_if = "Option::is_none")]
+    pub agent_overrides: Option<ModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -465,6 +555,19 @@ pub(crate) struct Assignment {
 }
 
 impl Step {
+    pub fn planned_agent_retry(&self) -> Option<&RetryPolicy> {
+        let call = self.agent_call.as_ref()?;
+        if call.operation == self.uses {
+            self.retry.as_ref()
+        } else {
+            self.service_retry.as_ref().map(|s| &s.retry)
+        }
+    }
+
+    pub fn retry_change(&self, policy: Option<RetryPolicy>) -> Option<RetryPolicy> {
+        policy.filter(|p| Some(p) != self.planned_agent_retry())
+    }
+
     pub fn retry_for(&self, action: &Action) -> Option<&RetryPolicy> {
         match &action.work {
             Some(work) if !work.producer() => self
@@ -598,6 +701,7 @@ pub(crate) enum Evidence {
         #[serde(rename = "attemptId")]
         attempt_id: String,
         outcome: Box<Outcome>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         log: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stderr: Option<String>,
@@ -644,6 +748,10 @@ pub(crate) enum Intent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Event {
+    Switch {
+        #[serde(flatten)]
+        rule: Box<Switch>,
+    },
     ReviewReplacement {
         revision: usize,
         review: Replacement,
@@ -727,6 +835,7 @@ pub(crate) enum ProgramStart {
 pub(crate) enum AgentFact {
     Transient { status: u16 },
     InvalidResponse,
+    ReportedFailure,
     Response,
 }
 
@@ -846,6 +955,21 @@ pub(crate) struct Diagnostics {
     pub workspace: Option<String>,
     pub session: Option<String>,
     pub artifacts: Map<String>,
+}
+
+impl Outcome {
+    pub fn withdrawn_reservation() -> (Self, Diagnostics) {
+        (
+            Self::Unstarted {
+                message: "withdrawn before admission".into(),
+                temporary: false,
+            },
+            Diagnostics {
+                program_start: Some(ProgramStart::NotStarted),
+                ..Default::default()
+            },
+        )
+    }
 }
 
 impl Diagnostics {

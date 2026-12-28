@@ -734,7 +734,7 @@ id = "imported"
 uses = "team.review@1"
 """)
     source = repo / "autopilot.toml"
-    source.write_text(config.replace("--project", "--package"))
+    source.write_text(config.replace("--project", "--package") + 'model = "package-only"\n')
     commit_all(repo, "Package reviewer")
     ap(proj, env, "sync")
     plan = ap(proj, env, "plan", "--workflow", "both")["data"]
@@ -744,6 +744,18 @@ uses = "team.review@1"
         assert definition["agent"] == name and definition["executor"] == "codex"
         assert step["args"] == definition["args"] == [flag]
     assert [a["name"] for a in ap(proj, env, "get", "agents")["data"]] == ["reviewer"]
+
+    tools = home / "bin"
+    tools.mkdir()
+    (tools / "codex").symlink_to("/usr/bin/false")
+    env = make_env(home, tools)
+    ap(proj, env, "add", "--workflow", "both")
+    ap(proj, env, "switch", "team.reviewer", "--from", "reviewer", code=2)
+    switched = ap(proj, env, "switch", "reviewer", "--from", "team.reviewer")["data"]["steps"]
+    assert len(switched) == 1 and switched[0]["nodeId"] == "J1/imported"
+    assert switched[0]["before"]["model"] == "package-only"
+    assert switched[0]["after"] == {"name": "reviewer", "executor": "codex", "args": ["--project"]}
+    ap(proj, env, "cancel")
 
     source.write_text(config.replace("[agents.reviewer]", "[agents.other]"))
     commit_all(repo, "Unknown local agent")

@@ -149,6 +149,10 @@ pub(crate) struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<super::PackageBinding>,
     pub planned: Step,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_agent: Option<super::AgentAssignment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry: Option<super::RetryPolicy>,
     pub executor: Executor,
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -446,7 +450,13 @@ impl Session {
                 current_turn: self.state.turn(id).map(compact_turn),
                 operation: step.uses.clone(),
                 package,
-                planned: step.clone(),
+                planned: Step {
+                    next_agent: None,
+                    next_retry: None,
+                    ..step.clone()
+                },
+                next_agent: self.plan.agent(id),
+                next_retry: step.next_retry.clone(),
                 executor: attempts.last().map_or_else(
                     || Executor::Operation(self.plan.assignment(id, None).operation),
                     Attempt::executor,

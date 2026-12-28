@@ -385,3 +385,15 @@ impl Frontier {
         Ok(())
     }
 }
+
+fn agent_plan() -> Result<crate::app::Plan, Message> {
+    use crate::app::{Catalog, Map};
+    let c = Catalog::read(
+        "version=2\n[execution]\nretry={limit=1,delay='2s',on=['invalidResponse']}\n[agents.codex]\nexecutor='codex'\n[operations.'ask@1']\nkind='agent'\nagent='codex'\ninstruction='ask'",
+        &Map::from([(
+            "review".into(),
+            "version=1\n[[nodes]]\nid='one'\nuses='ask@1'".into(),
+        )]),
+    )?;
+    Ok(c.plan("/simulation".into(), "review", &[])?)
+}

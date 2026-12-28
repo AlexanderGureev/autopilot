@@ -474,8 +474,14 @@ const EARLY_PROJECT: &str = include_str!("../../scenarios/approval/autopilot.tom
 const EARLY: &str = include_str!("../../scenarios/approval/workflows/early.toml");
 
 pub(super) fn early_dynamic_list_plan() -> Result<Plan, Message> {
+    dynamic_approval(EARLY_PROJECT)?
+        .plan("/simulation".into(), "early", &[])
+        .map_err(Message::from)
+}
+
+fn dynamic_approval(base: &str) -> Result<Catalog, Message> {
     let project = format!(
-        "{EARLY_PROJECT}\ninputs.item = {{ type = 'string' }}\n[operations.'write-list@1']\nkind='external'\nargv=['/usr/bin/perl','approval.pl']\noutputs.text={{type='string'}}\noutputs.items={{type='array',items={{type='string'}}}}\n[operations.'collect@1']\nkind='external'\nargv=['collect']\ninputs.records={{type='array'}}"
+        "{base}\ninputs.item = {{ type = 'string' }}\n[operations.'write-list@1']\nkind='external'\nargv=['/usr/bin/perl','approval.pl']\noutputs.text={{type='string'}}\noutputs.items={{type='array',items={{type='string'}}}}\n[operations.'collect@1']\nkind='external'\nargv=['collect']\ninputs.records={{type='array'}}"
     );
     let graph = EARLY
         .replace(
@@ -491,9 +497,7 @@ pub(super) fn early_dynamic_list_plan() -> Result<Plan, Message> {
             "foreach = { from = \"P.subject\", as = \"item\" }\ninputs.document = { from = \"A.text\" }",
         )
         + "\n[[nodes]]\nid='F'\nuses='collect@1'\ninputs.records={from='E.out'}";
-    Catalog::read(&project, &Map::from([("early".into(), graph)]))?
-        .plan("/simulation".into(), "early", &[])
-        .map_err(Message::from)
+    Catalog::read(&project, &Map::from([("early".into(), graph)])).map_err(Message::from)
 }
 
 pub(super) fn early_list_plan() -> Result<Plan, Message> {
@@ -896,6 +900,26 @@ fn interrupted_dialogue(change: bool, outcome: Outcome) -> Result<(), Message> {
         send(&mut s, Event::Pause)?;
         require!(s.state.removable(&s.plan.job_id));
     } else {
+        let mut other = s.clone();
+        let switch = super::switch_to(&other, "E", "claude");
+        other.apply(
+            &mut super::Memory::snapshot(&other).journal(),
+            "simulation",
+            switch,
+            other.time(),
+        )?;
+        decide(&mut other, "E", Answer::Text("current reply".into()))?;
+        send(&mut other, Event::Wake)?;
+        let transferred = action(&other, "E")?;
+        require!(
+            transferred.session.is_none()
+                && !json!(transferred.recovery)
+                    .to_string()
+                    .contains("stale reply")
+                && json!(transferred.recovery)
+                    .to_string()
+                    .contains("current reply")
+        );
         decide(&mut s, "E", Answer::Text("new reply".into()))?;
         send(&mut s, Event::Wake)?;
         let a = action(&s, "E")?;
@@ -1597,7 +1621,7 @@ fn admission() -> Result<(), Message> {
     restored.replay()
 }
 
-pub(super) fn recovery(seed: u64) -> Result<Session, Message> {
+fn recovery(seed: u64) -> Result<Session, Message> {
     launch_limits()?;
     admission()?;
     reservation(None, false)?;
@@ -2467,6 +2491,57 @@ fn observers(plan: Plan) -> Result<(), Message> {
     Ok(())
 }
 
+fn switched_failures(mut s: Session, catalog: &Catalog) -> Result<(), Message> {
+    let stale = s.retry_proposal("simulation", "J1/right")?;
+    let decision = super::clients::switch(
+        &mut s,
+        None,
+        crate::app::control::SwitchRequest {
+            agent: Some("claude".into()),
+            scope: crate::app::SwitchScope {
+                from: Some("codex".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    require!(
+        decision["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["nodeId"] == "J1/ask" && v["active"] == true)
+    );
+    require!(send(&mut s, stale.event()).is_err());
+    restart(&mut s)?;
+    super::queue::change(
+        &mut s,
+        catalog,
+        crate::app::Edit::Manual {
+            workflow: "branch".into(),
+            input: vec![],
+            after: Default::default(),
+        },
+    )?;
+    finish(&mut s, "J1/ask", json!({}))?;
+    for id in ["J1/left", "J1/right"] {
+        let p = s.retry_proposal("simulation", id)?;
+        require!(p.executor == "codex" && p.next_agent.name == "claude");
+        send(&mut s, p.event())?;
+    }
+    loop {
+        let Some(id) = s.state.running().next().cloned() else {
+            break;
+        };
+        let a = s.state.assigned(&id).unwrap();
+        require!(a.assignment.provider() == Some("claude"));
+        let path = a.node_id.clone();
+        finish(&mut s, &path, json!({}))?;
+    }
+    require!(s.exit_code() == 0 && s.state.attempts()["J1/author"] == 1);
+    Ok(())
+}
+
 fn parallel_failures() -> Result<(), Message> {
     let config = r#"version=2
 [execution]
@@ -2474,6 +2549,8 @@ maxParallel=3
 [notifications]
 channels=["desktop"]
 longRunningAfter="1h"
+[agents.claude]
+executor="claude"
 [agents.codex]
 executor = "codex"
 [operations."test@1"]
@@ -2604,6 +2681,7 @@ after=["left","right"]
         require!(before == s.report());
         restart(&mut s)?;
     }
+    switched_failures(s.clone(), &catalog)?;
     super::clients::retry_takeover(&s, "J1/right")?;
     let stale = s.retry_proposal("simulation", "J1/right")?;
     respond(
@@ -2643,7 +2721,9 @@ after=["left","right"]
     Ok(())
 }
 
-pub(super) fn operator() -> Result<Session, Message> {
+pub(super) mod switching;
+
+fn operator() -> Result<Session, Message> {
     parallel_failures()?;
     nested_failure()?;
     rejected_call_input()?;

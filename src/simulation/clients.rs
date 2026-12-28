@@ -27,6 +27,7 @@ struct Client<'a> {
     executor: bool,
     live: bool,
     inventory: Option<&'a Inventory>,
+    agents: Option<&'a str>,
     // What another client does while this one reads its source.
     meanwhile: Option<&'a dyn Fn() -> Change>,
 }
@@ -41,6 +42,7 @@ impl<'a> Client<'a> {
             executor: false,
             live: false,
             inventory: None,
+            agents: None,
             meanwhile: None,
         }
     }
@@ -744,6 +746,23 @@ impl Registry for Client<'_> {
 }
 
 impl Host for Client<'_> {
+    fn agents(&self) -> Result<crate::app::Project, Error> {
+        let source = self
+            .agents
+            .or_else(|| {
+                self.project
+                    .queue
+                    .as_ref()
+                    .map(|q| q.catalog.project.as_str())
+            })
+            .ok_or_else(|| Error::Request("missing simulation project".into()))?;
+        crate::app::Project::read_agents(source).map_err(|e| Error::project(e.into()))
+    }
+
+    fn check_program(&self, _: &str, _: &crate::app::AgentAssignment) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn warn(&self, _: &Message) {}
 
     type Database = Self;
@@ -993,6 +1012,141 @@ pub(super) fn confirm(
     }
     if preview.after() != actual.after() || screen.journal.borrow().records.len() != version + 1 {
         return Err("preview differs from committed revision".into());
+    }
+    Ok(())
+}
+
+pub(super) fn switch(
+    s: &mut Session,
+    config: Option<&str>,
+    request: crate::app::control::SwitchRequest,
+) -> Result<Value, Message> {
+    let store = RefCell::new(Memory::snapshot(s));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let client = Client {
+        agents: config,
+        ..Client::new(&store, &build, &s.plan)
+    };
+    let command = |preview| Change::Switch {
+        request: Box::new(request.clone()),
+        preview,
+        confirmation: None,
+    };
+    let version = s.history.len();
+    let preview = client.change(None, command(true));
+    if client.read(ID)?.history != s.history {
+        return Err("switch preview wrote a record".into());
+    }
+    let result = client.change(None, command(false));
+    let actual = client.read(ID)?;
+    if result.is_err() && (actual.history != s.history || preview.is_ok()) {
+        return Err("switch rejection changed state or differed from preview".into());
+    }
+    let (Reply::Switched(shown), Reply::Switched(written)) = (preview?, result?) else {
+        return Err("missing switch proposal".into());
+    };
+    if shown.recorded
+        || shown.confirmation != written.confirmation
+        || actual.history.len() != version + usize::from(written.recorded)
+        || actual.pinned != s.pinned
+    {
+        return Err("switch disagrees with its preview or rewrites the plan".into());
+    }
+    if written.recorded {
+        let event = actual.history[version].event.clone();
+        // Replay the operator decision on the virtual clock.
+        s.apply(&mut Memory::snapshot(s).journal(), ID, event, s.time())?;
+    }
+    Ok(json!(written))
+}
+
+pub(super) fn confirm_agents(
+    s: &Session,
+    items: &Inventory,
+    add: crate::app::queue::Add,
+) -> Result<(), Message> {
+    let store = RefCell::new(Memory::snapshot(s));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let screen = Client {
+        inventory: Some(items),
+        ..Client::new(&store, &build, &s.plan)
+    };
+    let revision = s.plan.queue.as_ref().unwrap().revision;
+    let observed = Some((ID, revision));
+    let preview = || {
+        let Reply::Edited(edit) = screen.change(
+            observed,
+            Change::Add {
+                add: add.clone(),
+                preview: true,
+            },
+        )?
+        else {
+            return Err(Message::from("missing add preview"));
+        };
+        Ok(edit)
+    };
+    let confirm = |token: &str| {
+        screen.change(
+            observed,
+            Change::Add {
+                add: crate::app::queue::Add {
+                    confirmation: Some(token.into()),
+                    ..add.clone()
+                },
+                preview: false,
+            },
+        )
+    };
+    let before = preview()?;
+    let command = |agent: &str, preview, confirmation| Change::Switch {
+        request: Box::new(crate::app::control::SwitchRequest {
+            scope: crate::app::SwitchScope {
+                from: Some("codex".into()),
+                ..Default::default()
+            },
+            agent: Some(agent.into()),
+            ..Default::default()
+        }),
+        preview,
+        confirmation,
+    };
+    let Reply::Switched(proposed) = screen.change(observed, command("claude", true, None))? else {
+        return Err("missing switch preview".into());
+    };
+    let peer = Client::new(&store, &build, &s.plan);
+    peer.change(None, command("claude", false, None))?;
+    let version = store.borrow().records.len();
+    if !matches!(
+        confirm(before.confirmation().unwrap()),
+        Err(Error::Conflict(_))
+    ) || !matches!(
+        screen.change(
+            observed,
+            command("claude", false, Some(proposed.confirmation))
+        ),
+        Err(Error::Conflict(_))
+    ) || store.borrow().records.len() != version
+        || screen.read(ID)?.plan.queue.as_ref().unwrap().revision != revision
+    {
+        return Err("a stale confirmation survived the switch".into());
+    }
+    let after = preview()?;
+    let data = super::public("add", &after)?;
+    for node in ["J4/impl", "M1-1/audit"] {
+        if data["plan"]["nodes"][node]["nextAgent"]["args"] != json!(["--additional-permissions"]) {
+            return Err(format!("missing rights on {node}").into());
+        }
+    }
+    confirm(after.confirmation().unwrap())?;
+    if screen.read(ID)?.plan.queue.as_ref().unwrap().jobs.len() != 4 {
+        return Err("fresh confirmation did not add J4".into());
     }
     Ok(())
 }

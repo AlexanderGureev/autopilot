@@ -98,6 +98,17 @@ pub(crate) trait Host {
 
     fn catalog(&self) -> Result<Catalog, Error>;
 
+    fn agents(&self) -> Result<super::Project, Error>;
+
+    fn check_program(&self, workspace: &str, agent: &super::AgentAssignment) -> Result<(), Error> {
+        let program = self
+            .program(&agent.executor)
+            .ok_or_else(|| Error::MissingTool(agent.executor.clone().into()))?;
+        runs::executable(workspace, &agent.name, program)
+            .map_err(|e| Error::MissingTool(e.into()))?;
+        Ok(())
+    }
+
     fn queue_workspace(&self) -> Result<super::QueueWorkspace, Error>;
 
     fn sources(&self) -> Result<super::Sources, Error>;
@@ -165,7 +176,53 @@ impl Session {
     }
 }
 
+mod switch;
+use super::{AgentAssignment, ModelSettings, RetryPolicy, Switch, SwitchScope};
+
+#[derive(Clone, Default)]
+pub(crate) struct SwitchRequest {
+    pub scope: SwitchScope,
+    pub agent: Option<String>,
+    pub settings: ModelSettings,
+    pub reset: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Switched {
+    #[serde(flatten)]
+    pub rule: Switch,
+    pub recorded: bool,
+    pub steps: Vec<SwitchedStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<Vec<String>>,
+    #[serde(skip)]
+    pub confirmation: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwitchedStep {
+    pub node_id: String,
+    pub before: AgentAssignment,
+    pub after: AgentAssignment,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry: Option<RetryPolicy>,
+    #[serde(skip)]
+    pub retry: Option<RetryPolicy>,
+}
+
 pub(crate) enum Change {
+    Switch {
+        request: Box<SwitchRequest>,
+        preview: bool,
+        confirmation: Option<String>,
+    },
     // Read from the terminal or file only after routing to the selected owner.
     Answer {
         request: String,
@@ -260,6 +317,11 @@ pub(crate) struct RetryProposal {
     pub mode: Mode,
     pub agent: String,
     pub executor: String,
+    pub next_agent: super::AgentAssignment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry: Option<super::RetryPolicy>,
+    #[serde(skip)]
+    pub retry: Option<super::RetryPolicy>,
     pub reason: Message,
     pub versions: Map<u64>,
     pub resolution: Message,
@@ -332,6 +394,9 @@ impl Session {
             mode,
             agent: agent.clone(),
             executor: executor.clone(),
+            next_agent: self.plan.agent(step).unwrap(),
+            next_retry: self.plan.nodes[step].next_retry.clone(),
+            retry: self.plan.nodes[step].retry.clone(),
             reason: Message::joined(" · ", reason),
             versions: a
                 .inputs
@@ -341,7 +406,7 @@ impl Session {
             resolution: Message::sentences([
                 operation,
                 msg!(
-                    "Costs and external effects may repeat. The assignment, the working copy and the plan settings stay the same. TOML changes need a new assignment."
+                    "Costs and external effects may repeat. The task and working copy stay the same. Check the next agent before confirming."
                 ),
             ]),
             next_read: super::view::attempt_args(run, &a.attempt_id),
@@ -358,6 +423,7 @@ pub(crate) enum Reply {
     Report(u8, Box<Report>),
     Snapshot(Box<Summary>),
     Retry(Box<RetryProposal>),
+    Switched(Box<Switched>),
     Question(Box<super::view::QuestionView>),
     Queue(Box<super::view::QueueView>),
     Available(super::sources::Available),
@@ -666,7 +732,10 @@ impl<H: Host> Operator<'_, H> {
         }
 
         if !transferred {
-            if !matches!(usage, Use::Preview | Use::RetryPreview) {
+            if !matches!(
+                usage,
+                Use::Preview | Use::RetryPreview | Use::Switch { preview: true }
+            ) {
                 db.recover_creation(&entry).map_err(Error::Storage)?;
             }
             if usage == Use::Read {
@@ -704,13 +773,25 @@ impl<H: Host> Operator<'_, H> {
                 )));
             }
         }
-        if (!by_id || usage == Use::Control)
+        if !matches!(usage, Use::Switch { .. })
+            && (!by_id || usage == Use::Control)
             && !session.closed()
             && read.is_none()
             && let Some(q) = &session.plan.queue
         {
             let changed = match self.host.sources() {
-                Ok(current) => current != q.catalog,
+                Ok(current) => session.definitions_changed(&q.catalog, &current, |name| {
+                    let command = if name.starts_with('-') {
+                        format!("ap switch --from={name} -- {name}")
+                    } else {
+                        format!("ap switch {name} --from {name}")
+                    };
+                    self.host.warn(&msg!(
+                        "Agent {name} has changed. To use its current declaration run {command}",
+                        name,
+                        command
+                    ));
+                }),
                 Err(e) => {
                     self.host.warn(&e.into());
                     true
@@ -728,8 +809,12 @@ impl<H: Host> Operator<'_, H> {
             && !(session.closed() && matches!(usage, Use::Cancel { .. }))
             && let runs::Scope::Git(target) = &a.scope
         {
-            self.host
-                .ensure_base(&a.id, &a.workspace, target, usage != Use::RetryPreview)?;
+            self.host.ensure_base(
+                &a.id,
+                &a.workspace,
+                target,
+                !matches!(usage, Use::RetryPreview | Use::Switch { preview: true }),
+            )?;
         }
         if matches!(usage, Use::Edit | Use::Create)
             && let Some((_, revision)) = self.observed
@@ -769,7 +854,11 @@ impl<H: Host> Operator<'_, H> {
     }
 
     fn target(&self, root: &str) -> Result<Option<Target>, Error> {
-        match self.host.queue_workspace()? {
+        self.target_for(root, self.host.queue_workspace()?)
+    }
+
+    fn target_for(&self, root: &str, workspace: QueueWorkspace) -> Result<Option<Target>, Error> {
+        match workspace {
             super::QueueWorkspace::Local => Ok(None),
             super::QueueWorkspace::Git => self.host.scope(root).map(Some),
         }
@@ -780,6 +869,16 @@ impl<H: Host> Operator<'_, H> {
         usage: Use,
         run: Option<String>,
         workflow: Option<String>,
+    ) -> Result<Option<Reader<H::Database>>, Error> {
+        self.saved_in(usage, run, workflow, None)
+    }
+
+    fn saved_in(
+        &mut self,
+        usage: Use,
+        run: Option<String>,
+        workflow: Option<String>,
+        workspace: Option<QueueWorkspace>,
     ) -> Result<Option<Reader<H::Database>>, Error> {
         self.run_id.clone_from(&run);
         let (mut db, incoming) = self.open(usage)?;
@@ -793,7 +892,10 @@ impl<H: Host> Operator<'_, H> {
             if let Some(name) = workflow {
                 Selection::Direct(root, name)
             } else {
-                let git = self.target(&root)?;
+                let git = match workspace {
+                    Some(mode) => self.target_for(&root, mode)?,
+                    None => self.target(&root)?,
+                };
                 Selection::Project(root, git)
             }
         };
@@ -834,6 +936,13 @@ impl<H: Host> Operator<'_, H> {
     ) -> Result<Reply, Error> {
         let mut after = None;
         let event = match change {
+            Change::Switch {
+                request,
+                preview,
+                confirmation,
+            } => {
+                return self.switch(run, *request, preview, confirmation);
+            }
             Change::Pause => Event::Pause,
             Change::Resume => Event::Resume,
             Change::ResumeAfter(cursor) => {
@@ -1202,9 +1311,13 @@ impl<H: Host> Operator<'_, H> {
         } else {
             (db.packages_dir(id).map_err(Error::Storage)?, Some(id))
         };
-        runs::preflight(&session.plan, packages_root.as_deref(), run_id, |key| {
-            self.host.program(key)
-        })?;
+        runs::preflight(
+            &session.plan,
+            &session,
+            packages_root.as_deref(),
+            run_id,
+            |key| self.host.program(key),
+        )?;
         observe(id, &session);
 
         let started = session.execute_observed(
@@ -1436,7 +1549,13 @@ impl<H: Host> Operator<'_, H> {
                 let snapshot = session.summary(&id, live, super::now().map_err(Error::Runtime)?);
                 return Ok(Reply::Queue(Box::new(snapshot.into_queue())));
             }
-            Task::Plan => return Ok(Reply::Plan(Box::new(session.pinned))),
+            Task::Plan => {
+                let plan = session.state.project(session.pinned);
+                catalog
+                    .check_assignments(&plan)
+                    .map_err(|e| Error::project(e.into()))?;
+                return Ok(Reply::Plan(Box::new(plan)));
+            }
             Task::Run => {
                 if session.state.begun() {
                     let live = db.refresh(&id, &mut session).map_err(Error::Storage)?;
@@ -1517,7 +1636,8 @@ impl<H: Host> Operator<'_, H> {
             .plan
             .pin_programs(packages_root.as_deref(), pinned_run)?;
         proposal.plan = proposal.plan.inspect_inputs()?;
-        let plan = &proposal.plan;
+        let projected = session.state.project(proposal.plan.clone());
+        let plan = &projected;
         let after = plan.queue.as_ref().unwrap();
         let started = session.state.begun();
         let paused = session.state.paused();
@@ -1571,7 +1691,7 @@ impl<H: Host> Operator<'_, H> {
                 paused,
                 change: delta,
                 result: RevisionResult::Preview {
-                    plan: Box::new(proposal.plan),
+                    plan: Box::new(projected),
                     confirmation,
                 },
             })));
@@ -1580,9 +1700,13 @@ impl<H: Host> Operator<'_, H> {
         let cursor = session.history.len();
         let changed = after.revision != q.revision;
         if adding && started && changed && review.is_none() {
-            runs::preflight(plan, packages_root.as_deref(), pinned_run, |key| {
-                self.host.program(key)
-            })?;
+            runs::preflight(
+                plan,
+                &session,
+                packages_root.as_deref(),
+                pinned_run,
+                |key| self.host.program(key),
+            )?;
             if !paused {
                 notify();
             }

@@ -4295,3 +4295,38 @@ exec /usr/bin/git "$@"
         "canary claude must never run during gallery_conflict"
     );
 }
+
+pub(super) fn switch(dir: &Sandbox, run: &str) {
+    let mut screen = Terminal::open(dir, &["watch", "--run", run]);
+    screen.expect("J1");
+    screen.input.write_all(b"g").unwrap();
+    screen.expect("new (claude)");
+    let preview = b":switch old --step J1/write\r";
+    screen
+        .input
+        .write_all(&[&preview[..], b"y"].concat())
+        .unwrap();
+    screen.expect("old (agy)");
+    dir.cli(
+        &[
+            "switch", "--step", "J1/write", "--effort", "low", "--run", run,
+        ],
+        0,
+    );
+    screen.input.write_all(b"y").unwrap();
+    screen.expect("version_conflict");
+    let next = || {
+        dir.cli(&["inspect", "J1/write", "--run", run], 0)["data"]["nodes"]["J1/write"]["nextAgent"]
+            .clone()
+    };
+    assert_eq!(next()["name"], "new");
+    screen.input.write_all(b"\x1b").unwrap();
+    screen.expect("new (claude)");
+    screen.input.write_all(preview).unwrap();
+    screen.expect("old (agy)");
+    screen.input.write_all(b"y").unwrap();
+    screen.expect("Agent switch recorded");
+    assert_eq!(next()["name"], "old");
+    screen.input.write_all(b"q").unwrap();
+    screen.finish(0);
+}

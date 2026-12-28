@@ -378,23 +378,53 @@ impl Session {
             })
     }
 
+    // A switch may close several reservations in one record. The previous
+    // running status identifies each of them even after the path is reused.
+    pub(super) fn switched_reservations(
+        &self,
+        index: usize,
+    ) -> impl DoubleEndedIterator<Item = &str> {
+        let record = &self.history[index];
+        record.changes.iter().filter_map(move |(node, status)| {
+            if matches!(record.event, Event::Switch { .. })
+                && matches!(status, Status::Waiting)
+                && let Some(Status::Running { attempt_id }) = self.history[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|r| r.changes.get(node))
+            {
+                return Some(attempt_id.as_str());
+            }
+            None
+        })
+    }
+
     pub(super) fn completions(&self) -> impl DoubleEndedIterator<Item = Completion<'_>> {
         self.history
             .iter()
-            .filter_map(|record| match &record.event {
-                Event::Finished { attempt_id, .. } | Event::Reconciled { attempt_id, .. } => {
-                    let (outcome, diagnostics) = self.state.receipt(attempt_id).unwrap();
-                    Some(Completion {
-                        id: attempt_id,
-                        withdrawn: self.state.withdrawn(attempt_id),
-                        finished: matches!(record.event, Event::Finished { .. })
-                            .then_some(record.time),
-                        record,
-                        outcome,
-                        diagnostics,
+            .enumerate()
+            .flat_map(move |(index, record)| {
+                let single = match &record.event {
+                    Event::Finished { attempt_id, .. } | Event::Reconciled { attempt_id, .. } => {
+                        Some(attempt_id.as_str())
+                    }
+                    _ => None,
+                };
+                single
+                    .into_iter()
+                    .chain(self.switched_reservations(index))
+                    .map(move |id| {
+                        let (outcome, diagnostics) = self.state.receipt(id).unwrap();
+                        Completion {
+                            id,
+                            withdrawn: self.state.withdrawn(id),
+                            finished: (!matches!(record.event, Event::Reconciled { .. }))
+                                .then_some(record.time),
+                            record,
+                            outcome,
+                            diagnostics,
+                        }
                     })
-                }
-                _ => None,
             })
     }
 

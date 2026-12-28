@@ -52,6 +52,8 @@ Below T is an attempt, Q a question, J a job and V a version. The time of a requ
 
 **INV-029 · 4 records after Begin.** For one marked nested member, probe Pause, Resume, Stop, Cancel, receipt of a verified transfer, admission on a miss a confirmed program result and late start evidence during reconciliation. Repeat requests even after a decision. Both a transfer and an executed result must reach the check once in separate branches. Neither can authorize the other. Stop and Cancel withdraw the reservation and Pause suspends it.
 
+**One agent · 4 records after Begin.** Nine requests cover Switch, Pause, Stop, Resume, Wake and admission and completion of T1 and T2. Every admission must match the current executor. Both Admit(T1) → Switch → Finished(T1) and Switch → Wake → Admit(T2) → Finished(T2) reach a single accepted result. A late admission of T1 after withdrawal is rejected. A stopped call can report an outcome without a success.
+
 **parallel-join · 6 records after Begin.** A and B are reserved. The options in order are Pause, Resume, Stop, Cancel, then Admit and a successful Finished for A, then for B.
 
 - `Stop → Resume → Admit(A)` rejects the admission. After a pause with a continuation it is permitted once. An early Finished is rejected.
@@ -175,6 +177,8 @@ autopilot simulate --scenario model-check-timeout --seed 42 --json
 <a name="limits"></a>
 
 ## INV-021. Grounds and limits of retries
+
+**A switched retry · 5 records after confirmed failure or 3 after automatic dispatch.** The common search probes Switch, Wake, Pause, Stop, Resume and admissions of T2 and T3. The manual branch also probes the original Retry at every prefix. Retry → Wake → Switch → Wake → Admit(T3) is reachable. The automatic branch starts with T2 reserved at its deadline of 4 s and advances in 1 s steps. Both reach T3 on the next Wake with one retry mark and no second delay. T2 remains inadmissible. At most one admission is possible across both IDs. INV-007 bounds dispatches only in the search without reservation reissue.
 
 **A waiting agent · 4 records with a step of 1 s.** After invalidResponse T1 is permitted one retry in 2 s. The shared search checks Wake, a targeted Retry, Pause, Resume, Stop, Cancel and Admit(T2). INV-003, INV-014 and INV-021 are checked by the times and the actions in the journal. A dispatch is possible once, from the due time on, and an admission needs a current reservation and a permitted mode. A refusal to a competing Retry, a dispatch on the edge and the admission that follows are all reached.
 

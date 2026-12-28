@@ -494,9 +494,9 @@ Use the `attemptId` from `inspect` for `A`. In `run`, `q` leaves work in the bac
 | Control from the project | `s` | Review a stop. Enter interrupts current steps, Esc goes back |
 | Control from the project | `c` | Choose permanent cancellation with or without cleanup |
 | Control from the project | `R` | On the graph open the step’s question or a failed agent’s retry proposal |
-| Control from the project | `:` | Enter a queue command or an answer from a file |
+| Control from the project | `:` | Enter switch, a queue command or a file answer |
 | Commands | `:add 010` | Preview an addition, jobs may be dispatched at once |
-| Commands | `y` | Write the addition after the preview |
+| Commands | `y` | Confirm the previewed addition or switch |
 | Commands | `:move J2 --first` | Raise the priority |
 | Commands | `:remove J2` | Remove a job without consumers |
 | Commands | `:answer ID --file PATH` | Answer an open question from a file |
@@ -517,6 +517,26 @@ Use the `attemptId` from `inspect` for `A`. In `run`, `q` leaves work in the bac
 Check `attention` and `nextRead` in `ap status --run ID --json`. If the outcome is unknown, verify files and external services before retrying. **A retry can repeat a charge or publication.**
 
 For a failed agent press `R` on the step or preview `ap retry STEP --run ID --json`. Use the full step path. If offered, confirm one retry with `ap retry STEP --run ID --confirm TOKEN` using `data.confirmation`. This can resume other work. For a failed external program use `resume` and check the inbox.
+
+#### Switching agents
+
+If an agent runs out of quota, preview a replacement. Check the arguments and permissions, then record the change. Review the new retry proposal and use its token only with the owner's consent. Reset while the run is still open to return all matching steps to their planned agents.
+
+```sh
+ap get agents
+ap switch codex --from agy --run ID --dry-run
+ap switch codex --from agy --run ID
+ap switch --step J1/impl --model MODEL --effort high --run ID
+ap retry J1/impl --run ID --json
+ap retry J1/impl --run ID --confirm TOKEN
+ap switch --reset --from codex --run ID
+```
+
+`--from` matches the name of the next agent. Narrow it with `--operation review@1` or `--step J1`. Either selector works on its own. A group such as `J1/read` covers later lists too. A specific dynamic member such as `J1/read/0` keeps its choice only until the list changes. A settings-only change requires one agent name. Naming an agent loads its current project declaration. For the original name, operation and node overrides still apply. Command options take precedence. Arguments always come from the declaration.
+
+The rule covers later jobs in this run. Completed work stays accepted and admitted attempts keep their agent. A new provider receives the same workspace, inputs, unfinished turn, feedback and relevant history with active answers. Provider sessions and raw diagnostics stay private to the provider. Changing settings alone preserves a confirmed session. Switching starts no work. Follow `nextStep` if the driver is absent. In `watch`, use `:switch codex --from agy` and confirm with `y`.
+
+Both switch previews and writes require the selected programs. Planning, previewing additions and adding before the start work without them. Starting and adding work to a started queue check the effective programs. Model availability is unchecked. See `nextAgent` in `inspect --json` and `nextRetry` for a changed retry policy.
 
 #### Automatic retries
 

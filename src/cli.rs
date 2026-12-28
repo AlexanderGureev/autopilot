@@ -392,6 +392,37 @@ pub(crate) enum Control {
         run: Option<String>,
     },
 
+    /// Change the agent or its settings for future calls in an open run
+    #[command(after_help = "ap switch codex --from agy --dry-run")]
+    Switch {
+        /// A name in the current project's [agents]
+        agent: Option<String>,
+        /// Match the agent of the next call
+        #[arg(long)]
+        from: Option<String>,
+        /// Match the full agent operation name
+        #[arg(long, conflicts_with = "step")]
+        operation: Option<String>,
+        /// Select a step, job, workflow or foreach group
+        #[arg(long)]
+        step: Option<String>,
+        /// Override the model. Model availability is not checked
+        #[arg(long)]
+        model: Option<String>,
+        /// Override the effort
+        #[arg(long)]
+        effort: Option<String>,
+        /// Restore the original plan settings
+        #[arg(long, conflicts_with_all = ["agent", "model", "effort"])]
+        reset: bool,
+        /// Check and show the change without recording it
+        #[arg(long)]
+        dry_run: bool,
+        /// A runId from ap history
+        #[arg(long)]
+        run: Option<String>,
+    },
+
     /// Show a proposal to retry one agent failure, or confirm it
     #[command(after_help = "ap retry J1/agy --run ID --json")]
     Retry {
@@ -473,6 +504,7 @@ impl Control {
             | Self::Pause { run }
             | Self::Stop { run }
             | Self::Cancel { run, .. }
+            | Self::Switch { run, .. }
             | Self::Retry { run, .. }
             | Self::Resume { run } => run,
         };
@@ -530,6 +562,33 @@ impl Command {
                     },
                     Control::Pause { .. } => Change::Pause,
                     Control::Resume { .. } => Change::Resume,
+                    Control::Switch {
+                        agent,
+                        from,
+                        operation,
+                        step,
+                        model,
+                        effort,
+                        reset,
+                        dry_run,
+                        ..
+                    } => {
+                        use crate::app::{ModelSettings, SwitchScope, control::SwitchRequest};
+                        Change::Switch {
+                            request: Box::new(SwitchRequest {
+                                scope: SwitchScope {
+                                    from,
+                                    operation,
+                                    step,
+                                },
+                                agent,
+                                settings: ModelSettings { model, effort },
+                                reset,
+                            }),
+                            preview: dry_run,
+                            confirmation: None,
+                        }
+                    }
                     Control::Retry { step, confirm, .. } => Change::Retry {
                         step,
                         confirmation: confirm,

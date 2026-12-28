@@ -508,19 +508,18 @@ impl Screen {
                 break;
             }
             let was_following = matches!(self.ui.page, Page::Graph) && self.ui.follow;
-            let stopping = matches!(self.ui.page, Page::Stop);
-            if self.ui.confirming()
-                && !matches!(self.ui.prompt, Some(Prompt::Command(_)))
+            let confirming =
+                self.ui.confirming() && !matches!(self.ui.prompt, Some(Prompt::Command(_)));
+            if confirming
                 && (!shown || self.ui.more)
-                && matches!(key, b'\r' | b'\n' | b'a' | b'r' | b':')
+                && matches!(key, b'\r' | b'\n' | b'a' | b'r' | b':' | b'y')
             {
                 continue;
             }
             if !self.ui.key(key, s, id, live, apply) {
                 return Ok(false);
             }
-            if self.ui.refresh_question(s, live) || !stopping && matches!(self.ui.page, Page::Stop)
-            {
+            if self.ui.refresh_question(s, live) || !confirming && self.ui.confirming() {
                 shown = false;
             }
             if matches!(self.ui.page, Page::Cancel)
@@ -578,6 +577,7 @@ enum Page {
     Question(Option<String>),
     Error(String),
     Preview(String, Box<crate::app::queue::Add>, usize),
+    Switch(String, Box<crate::app::control::SwitchRequest>, String),
     Reading {
         intake: Box<Intake>,
         revision: usize,
@@ -664,7 +664,7 @@ struct Browser {
 
 impl Browser {
     fn confirming(&self) -> bool {
-        matches!(self.page, Page::Stop) || self.resume_cursor().is_some()
+        matches!(self.page, Page::Stop | Page::Switch(..)) || self.resume_cursor().is_some()
     }
 
     fn resume_cursor(&self) -> Option<usize> {
@@ -886,6 +886,25 @@ impl Browser {
                         .map_err(|e| Failure::request(e.to_string()))
                         .and_then(|line| self.parse(prompt, line, s, id));
                     match result {
+                        Ok((Change::Switch { request, .. }, revision)) => {
+                            match apply(
+                                Change::Switch {
+                                    request: request.clone(),
+                                    preview: true,
+                                    confirmation: None,
+                                },
+                                revision,
+                            ) {
+                                Ok(Reply::Switched(result)) => {
+                                    let text = super::changes::switched(&self.locale, &result);
+                                    self.page = Page::Switch(text, request, result.confirmation);
+                                    self.reviewed = 0;
+                                    self.scroll = 0;
+                                    self.message = None;
+                                }
+                                other => self.result(other),
+                            }
+                        }
                         Ok((Change::Add { add, .. }, revision)) => {
                             self.add(add, true, revision, apply);
                         }
@@ -998,6 +1017,15 @@ impl Browser {
                     self.back();
                     self.result(apply(cmd, 0));
                 }
+            }
+            b'y' if let Page::Switch(_, request, token) = &self.page => {
+                let cmd = Change::Switch {
+                    request: request.clone(),
+                    preview: false,
+                    confirmation: Some(token.clone()),
+                };
+                self.back();
+                self.result(apply(cmd, 0));
             }
             b'y' if let Page::Preview(_, add, revision) = &self.page => {
                 let (add, revision) = (*add.clone(), *revision);
@@ -1195,6 +1223,11 @@ impl Browser {
                 self.follow = true;
                 Some(Note::Answer(request))
             }
+            Ok(Reply::Switched(result)) => Some(Note::Info(if result.recorded {
+                tr!(self.locale, "Agent switch recorded")
+            } else {
+                tr!(self.locale, "No new switch recorded")
+            })),
             Ok(Reply::Edited(change)) => Some(Note::Info(tr!(
                 self.locale,
                 "The queue is updated · version {n}",
@@ -1255,6 +1288,8 @@ impl Browser {
             .map_err(|e| Failure::syntax(line.split_whitespace().next().unwrap_or(""), &argv, e))?
             .command;
         match &mut cmd {
+            Command::Saved(Control::Switch { run, .. })
+                if run.as_deref().is_none_or(|r| r == id) => {}
             Command::Add { dry_run: false, .. } | Command::Move { .. } | Command::Remove { .. }
                 if s.plan.queue.is_some() => {}
             Command::Saved(Control::Answer {

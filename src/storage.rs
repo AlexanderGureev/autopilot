@@ -552,7 +552,10 @@ impl Database {
             kit.mark_database().map_err(error)?;
         }
 
-        let flags = if matches!(usage, Use::Read | Use::Preview | Use::RetryPreview) {
+        let flags = if matches!(
+            usage,
+            Use::Read | Use::Preview | Use::RetryPreview | Use::Switch { preview: true }
+        ) {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE

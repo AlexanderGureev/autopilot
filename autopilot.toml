@@ -22,6 +22,12 @@ args = ["--dangerously-skip-permissions"]
 model = "gemini-4-neon"
 effort = "xhigh"
 
+[agents.codex]
+executor = "codex"
+args = ["--subagents", "--sandbox", "danger-full-access"]
+model = "gpt-6.3-astra"
+effort = "xhigh"
+
 [integration]
 resolve = "project.resolve@1"
 

@@ -31,6 +31,12 @@ impl GroupTree {
 }
 
 #[derive(Debug, PartialEq, Clone)]
+pub(super) struct Expansion {
+    pub members: Vec<String>,
+    pub version: u64,
+}
+
+#[derive(Debug, PartialEq, Clone)]
 pub(super) struct SessionOwner {
     pub provider: String,
     pub id: String,
@@ -342,6 +348,16 @@ impl Attempt {
             }
             _ => None,
         }
+    }
+
+    pub fn started_agent(&self) -> Option<&str> {
+        let receipt = self.receipt.as_ref()?;
+        (self.site.is_some()
+            && receipt.diagnostics.program_start != Some(ProgramStart::NotStarted)
+            && (!matches!(receipt.outcome, Outcome::Unstarted { .. })
+                || receipt.diagnostics.program_start == Some(ProgramStart::Confirmed)))
+        .then(|| self.action.assignment.provider())
+        .flatten()
     }
 
     pub fn released(&self) -> bool {

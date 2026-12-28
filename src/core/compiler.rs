@@ -59,6 +59,7 @@ impl Definition {
     ) -> Self {
         let schema = json!({"type":"string","minLength":1});
         Self {
+            agent_overrides: None,
             package: None,
             role,
             description: Some(description.english()),
@@ -138,6 +139,7 @@ pub(crate) struct Catalog {
     pub(super) execution: Execution<RetryPolicy>,
     capabilities: Map<Vec<RetryCause>>,
     pub(super) configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
+    pub(super) check_calls: fn(&Catalog, &Plan) -> Result<(), String>,
     pub(super) routes: fn(&mut Plan),
     pub config: Project,
     pub protected: Names,
@@ -158,7 +160,7 @@ struct ListConsumer {
 pub(crate) struct Graph {
     timeouts: Map<u64>,
     retries: Map<RetryPolicy>,
-    agents: Map<AgentSettings>,
+    agents: Map<(AgentSettings, AgentCall)>,
     pub package: Option<String>,
     pub file: String,
     pub source: Workflow,
@@ -412,6 +414,7 @@ impl Catalog {
         check_agent: impl Fn(&str, &AgentSettings) -> Result<(), String>,
         register: fn(&Project, &mut Map<Definition>) -> Result<Map<Workflow>, String>,
         configure: fn(&Catalog, &mut Plan, &mut Queue) -> Result<(), String>,
+        check_calls: fn(&Catalog, &Plan) -> Result<(), String>,
         routes: fn(&mut Plan),
     ) -> Result<Self, ProjectError> {
         let mut project = Project::read(&sources.project)?;
@@ -441,6 +444,7 @@ impl Catalog {
                 env: execution.env.clone(),
             },
             configure,
+            check_calls,
             routes,
             notifications: notifications(project.notifications.take())
                 .map_err(|e| format!("autopilot.toml notifications: {e}"))?,
@@ -838,14 +842,24 @@ impl Catalog {
             let operation = def
                 .role
                 .and_then(|role| role.agent(self.config.integration.as_ref()))
-                .map_or(&def.operation, |key| &self.definitions[key].operation);
+                .unwrap_or(&node.uses);
             if let Operation::Agent {
                 executor, settings, ..
-            } = operation
+            } = &self.definitions[operation].operation
             {
                 check_agent(executor, &AgentSettings::from(&node.settings))
                     .map_err(|e| format!("{id} {executor}: {e}"))?;
-                agents.insert(id.clone(), settings.with(&node.settings));
+                agents.insert(
+                    id.clone(),
+                    (
+                        settings.with(&node.settings),
+                        AgentCall {
+                            operation: operation.into(),
+                            overrides: node.settings.clone(),
+                            inherit_retry: node.retry.is_none() && def.operation.is_program(),
+                        },
+                    ),
+                );
             } else if node.settings.model.is_some() {
                 return Err(format!("{id}.model requires an agent").into());
             } else if node.settings.effort.is_some() {
@@ -900,7 +914,7 @@ impl Catalog {
                 .into());
             }
 
-            if node.check && operation.reusable() {
+            if node.check && def.operation.reusable() {
                 return Err(format!("{id}: {} cannot use reuse for check", node.uses).into());
             }
 
@@ -1362,6 +1376,28 @@ impl Catalog {
         })
     }
 
+    pub(super) fn agent_operations(&self) -> Map<String> {
+        self.definitions
+            .iter()
+            .filter_map(|(name, def)| match &def.operation {
+                Operation::Agent { agent, .. } => Some((name.clone(), agent.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn retry_capabilities(&self) -> Map<Vec<RetryCause>> {
+        if self
+            .definitions
+            .values()
+            .any(|d| matches!(d.operation, Operation::Agent { .. }))
+        {
+            self.capabilities.clone()
+        } else {
+            Map::new()
+        }
+    }
+
     pub fn plan(&self, workspace: String, name: &str, input: &[String]) -> Result<Plan, Rejection> {
         let graph = self.workflow(name).map_err(Rejection::Request)?;
         let file = &graph.file;
@@ -1380,6 +1416,8 @@ impl Catalog {
             outputs: Map::new(),
             execution: self.execution.clone(),
             notifications: self.notifications.clone(),
+            agent_operations: self.agent_operations(),
+            retry_capabilities: self.retry_capabilities(),
             resources: self.config.resources.clone(),
             packages: Map::new(),
             definitions: Map::new(),
@@ -1515,7 +1553,15 @@ impl Catalog {
                     check: node.check,
                     max_repairs: node.max_repairs,
                     uses: node.uses.clone(),
-                    settings: graph.agents.get(&node.id).cloned().unwrap_or_default(),
+                    settings: graph
+                        .agents
+                        .get(&node.id)
+                        .map(|(settings, _)| settings.clone())
+                        .unwrap_or_default(),
+                    agent_call: graph
+                        .agents
+                        .get(&node.id)
+                        .map(|(_, call)| Box::new(call.clone())),
                     inputs,
                     resources: resources.clone(),
                     exports,
@@ -1604,7 +1650,15 @@ impl Catalog {
                         retry: graph.retries.get(&node.id).cloned(),
                         parent: parent.map(String::from),
                         uses: node.uses.clone(),
-                        settings: graph.agents.get(&node.id).cloned().unwrap_or_default(),
+                        settings: graph
+                            .agents
+                            .get(&node.id)
+                            .map(|(settings, _)| settings.clone())
+                            .unwrap_or_default(),
+                        agent_call: graph
+                            .agents
+                            .get(&node.id)
+                            .map(|(_, call)| Box::new(call.clone())),
                         inputs: bound,
                         resources,
                         ..Default::default()
@@ -1637,6 +1691,7 @@ fn definition(
     decl: Declaration,
     package: Option<&str>,
 ) -> Result<Definition, String> {
+    let mut agent_overrides = None;
     let (description, operation, contract) = match decl {
         Declaration::Command { description, argv } => (
             description,
@@ -1681,6 +1736,9 @@ fn definition(
             inputs,
             outputs,
         } => {
+            if settings != ModelSettings::default() {
+                agent_overrides = Some(settings.clone());
+            }
             let task = match (instruction, skill) {
                 (Some(text), None) if !text.trim().is_empty() => Task::Instruction(text),
                 (None, Some(name)) if !name.trim().is_empty() => Task::Skill(name),
@@ -1744,6 +1802,7 @@ fn definition(
     }
 
     Ok(Definition {
+        agent_overrides,
         package: package.map(str::to_owned),
         role: None,
         description,

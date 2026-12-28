@@ -540,6 +540,26 @@ impl Transcript {
         let mut head = vec![frame.trail(graph, Some(&name), &[(tone, &status), (PLAIN, &clock)])];
 
         let index = self.pinned.or_else(|| step.preferred());
+        let planned = &s.plan.nodes[node];
+        // The attempt heading already identifies the agent on an unchanged
+        // call. Keep the space for the transcript, especially on small screens.
+        if let Some(agent) = s.plan.agent(node)
+            && (planned.next_agent.is_some() || index.is_none_or(|i| {
+                !matches!(&step.attempts[i].action.assignment.operation,
+                    crate::app::Operation::Agent {agent: name,executor,settings,..}
+                        if name==&agent.name && executor==&agent.executor && settings==&agent.settings)
+            }))
+        {
+            let next = crate::cli::observation::next_agent(
+                locale,
+                &agent,
+                planned
+                    .next_retry
+                    .as_ref()
+                    .or(planned.planned_agent_retry()),
+            );
+            head.extend(paint(&[Item::Text(BLUE, next)], c));
+        }
         let mut intro = Vec::new();
         let mut tail = Vec::new();
         let mut start = step.questions.first().map_or(s.time(), |q| q.opened);

@@ -396,11 +396,14 @@ fn session_id<'a>(id: &'a Value, expected: Option<&str>) -> Result<&'a str, Stri
 fn confirmed(session: String, outcome: Result<Outcome, String>, eligible: bool) -> Reply {
     Reply::Response {
         session: Some(session),
-        fact: eligible.then_some(if outcome.is_err() {
-            AgentFact::InvalidResponse
-        } else {
-            AgentFact::Response
-        }),
+        // A valid failure message belongs to the dialogue even when a
+        // denied permission rules out retry. A later capture error does not.
+        fact: match &outcome {
+            Ok(Outcome::Failed { .. }) => Some(AgentFact::ReportedFailure),
+            Ok(_) if eligible => Some(AgentFact::Response),
+            Err(_) if eligible => Some(AgentFact::InvalidResponse),
+            _ => None,
+        },
         outcome: outcome.unwrap_or_else(|message| Outcome::Failed { message }),
     }
 }

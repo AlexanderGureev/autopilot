@@ -562,6 +562,8 @@ impl Plan {
             outputs: Map::new(),
             execution: catalog.execution.clone(),
             notifications: catalog.notifications.clone(),
+            agent_operations: catalog.agent_operations(),
+            retry_capabilities: catalog.retry_capabilities(),
             resources: cfg.resources.clone(),
             packages: Map::new(),
             definitions: Map::new(),
@@ -693,12 +695,12 @@ impl Plan {
                         },
                     );
                     probe
-                        .compile_queue(catalog, sample, &[])
+                        .compile_queue(catalog, state, sample, &[])
                         .map_err(Rejection::Project)?;
                 }
             }
         }
-        plan.compile_queue(catalog, q, &sequence)
+        plan.compile_queue(catalog, state, q, &sequence)
             .map_err(Rejection::Project)?;
         if unchanged {
             return Ok(Proposal {
@@ -733,6 +735,7 @@ impl Plan {
     fn compile_queue(
         &mut self,
         catalog: &Catalog,
+        state: &State,
         mut q: Queue,
         sequence: &[String],
     ) -> Result<(), Message> {
@@ -811,6 +814,7 @@ impl Plan {
         if self.queue.as_ref().unwrap().target.is_some() {
             (catalog.routes)(self);
         }
+        (catalog.check_calls)(catalog, &state.project(self.clone()))?;
         Ok(())
     }
 
@@ -851,6 +855,7 @@ impl Plan {
         self.definitions.insert(
             uses.clone(),
             Definition {
+                agent_overrides: None,
                 package: graph.package.clone(),
                 role: None,
                 description: graph.source.description.clone(),

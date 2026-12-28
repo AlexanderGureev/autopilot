@@ -179,18 +179,7 @@ pub(in crate::simulation) fn run(
 // Both clients submit the identical decision. Keep the original event
 // addressable after every write, including a successful first confirmation.
 fn known_failure(run: &str) -> Result<(), Message> {
-    use crate::app::{Catalog, Map};
-    let c = Catalog::read(
-        "version=2\n[execution]\nretry={limit=1,delay='2s',on=['invalidResponse']}\n[agents.codex]\nexecutor='codex'\n[operations.'ask@1']\nkind='agent'\nagent='codex'\ninstruction='ask'",
-        &Map::from([(
-            "review".into(),
-            "version=1\n[[nodes]]\nid='one'\nuses='ask@1'".into(),
-        )]),
-    )?;
-    let started = begin(
-        &Session::new(c.plan("/simulation".into(), "review", &[])?),
-        run,
-    )?;
+    let started = begin(&Session::new(super::agent_plan()?), run)?;
     let first = super::original(&started, "one")?;
     let site = site(&started.plan, first);
     let (_, admitted) = probe(
@@ -212,6 +201,7 @@ fn known_failure(run: &str) -> Result<(), Message> {
         },
     )?;
     let retry = root.retry_proposal(run, "one")?.event();
+    reissue(&root, run, Some(retry.clone()), &site)?;
     let mut reached = [false; 3];
     explore(
         root,
@@ -309,6 +299,8 @@ fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), 
         2000,
     )?;
     let mut reached = [false; 3];
+    let (_, due) = super::probe_at(&root, run, &Event::Wake, 4000)?;
+    reissue(&due, run, None, &site)?;
     let mut frontier = super::Frontier::new(root, 4);
     for _ in 0..4 {
         frontier.advance(
@@ -632,6 +624,103 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
                 "INV-008: expected a new Unknown after approval, got assignment without reconciliation",
             ));
         }
+    }
+    Ok(())
+}
+
+// The automatic branch starts at the due dispatch. The manual one starts
+// before consent. The first reservation stays addressable even after T3.
+fn reissue(
+    root: &Session,
+    run: &str,
+    retry: Option<Event>,
+    site: &crate::app::Site,
+) -> Result<(), Message> {
+    let manual = retry.is_some();
+    let depth = if manual { 5 } else { 3 };
+    let mut reached = [false; 2];
+    let mut frontier = super::Frontier::new(root.clone(), depth);
+    for _ in 0..depth {
+        frontier.advance(
+            run,
+            if manual { 1 } else { 1000 },
+            |s| {
+                let mut events = vec![
+                    (
+                        "switch".into(),
+                        crate::simulation::switch_to(s, "one", "claude"),
+                    ),
+                    ("wake".into(), Event::Wake),
+                    ("pause".into(), Event::Pause),
+                    ("stop".into(), Event::Stop),
+                    ("resume".into(), Event::Resume),
+                ];
+                if let Some(event) = &retry {
+                    events.push(("retry".into(), event.clone()));
+                }
+                for n in 2..=3 {
+                    events.push((
+                        format!("admit{n}"),
+                        Event::Admit {
+                            attempt_id: format!("1:one:{n}"),
+                            site: site.clone(),
+                        },
+                    ));
+                }
+                (7 + usize::from(manual), events)
+            },
+            |path, _, _, effect, s| {
+                let mut executor = "codex";
+                let mut admitted = 0;
+                let mut marks = 0;
+                let mut issues = 0;
+                for r in &s.history[3..] {
+                    match &r.event {
+                        Event::Switch { .. } => executor = "claude",
+                        Event::Admit { attempt_id, .. } => {
+                            admitted += 1;
+                            let a = s
+                                .history
+                                .iter()
+                                .flat_map(super::starts)
+                                .find(|a| a.attempt_id == *attempt_id)
+                                .ok_or("missing retry")?;
+                            if a.assignment.provider() != Some(executor)
+                                || admitted > 1
+                                || marks != 1
+                            {
+                                return Err("INV-021: stale or duplicated retry admission".into());
+                            }
+                        }
+                        _ => {}
+                    }
+                    for a in super::starts(r) {
+                        issues += 1;
+                        marks += usize::from(a.retry.is_some());
+                        if marks != 1 || issues > 2 || a.assignment.provider() != Some(executor) {
+                            return Err("INV-021: wrong reservation or duplicate retry mark".into());
+                        }
+                    }
+                }
+                let prefix = if manual {
+                    &["retry", "wake", "switch", "wake"][..]
+                } else {
+                    &["switch", "wake"][..]
+                };
+                if path.len() == prefix.len() + 1 && path[..prefix.len()] == *prefix {
+                    reached[0] |= path.last().unwrap() == "admit3"
+                        && effect == Effect::Recorded
+                        && admitted == 1
+                        && issues == 2;
+                    reached[1] |= path.last().unwrap() == "admit2" && effect == Effect::Rejected;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    frontier.finish()?;
+    if reached != [true; 2] {
+        return Err(format!("missing reissue witness manual={manual} {reached:?}").into());
     }
     Ok(())
 }

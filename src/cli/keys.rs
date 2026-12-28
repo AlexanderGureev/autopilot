@@ -96,12 +96,12 @@ pub(super) const RETRY: Key = Key(
 pub(super) const COMMAND: Key = Key(
     ":",
     msg!("Command"),
-    msg!("Enter a queue command or an answer from a file"),
+    msg!("Enter switch, a queue command or a file answer"),
 );
 pub(super) const CONFIRM: Key = Key(
     "y",
     msg!("Confirm"),
-    msg!("Write the addition after the preview"),
+    msg!("Confirm the previewed addition or switch"),
 );
 pub(super) const SUBMIT: Key = Key(
     "Enter",

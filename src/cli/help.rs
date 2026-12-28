@@ -642,7 +642,7 @@ pub(crate) fn agents(
             entry["name"] = json!(name);
             entry
         } else {
-            json!(super::plan::agent_details(
+            json!(super::observation::agent_details(
                 name,
                 &agent.executor,
                 &agent.settings
@@ -798,7 +798,7 @@ fn operations(
             entry["args"] = if machine {
                 json!(args)
             } else {
-                json!(super::plan::agent_args(args))
+                json!(super::observation::agent_args(args))
             };
         }
         entry["permissions"] = json!(tr!(

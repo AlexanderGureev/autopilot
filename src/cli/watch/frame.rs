@@ -157,20 +157,40 @@ impl Actor {
 }
 
 pub(super) fn actor(locale: &Locale, s: &Session, id: &str, full: bool) -> Actor {
-    let operation = s
-        .state
-        .latest(id)
-        .filter(|_| {
-            matches!(
-                s.state.status(id),
-                Some(Status::Running { .. })
-                    | Some(Status::Blocked { .. })
-                    | Some(Status::Failed { .. })
-            )
-        })
-        .map_or(&s.plan.definitions[&s.plan.nodes[id].uses].operation, |a| {
-            &a.assignment.operation
-        });
+    let issued = s.state.latest(id).filter(|_| {
+        matches!(
+            s.state.status(id),
+            Some(Status::Running { .. } | Status::Failed { .. } | Status::Blocked { .. })
+        )
+    });
+    if let Some(next) = s.plan.agent(id) {
+        let mut name = crate::cli::observation::agent_name(&next.name, &next.executor);
+        if let Some(action) = issued
+            && let Operation::Agent {
+                agent, executor, ..
+            } = &action.assignment.operation
+            && (agent != &next.name || executor != &next.executor)
+        {
+            name = if !full && agent != &next.name {
+                format!("{agent} → {}", next.name)
+            } else {
+                format!(
+                    "{} → {name}",
+                    crate::cli::observation::agent_name(agent, executor)
+                )
+            };
+        }
+        if issued.is_none_or(|a| a.assignment.provider().is_some()) {
+            return Actor {
+                style: VIOLET,
+                name,
+                mark: mark(&next.executor),
+            };
+        }
+    }
+    let operation = issued.map_or(&s.plan.definitions[&s.plan.nodes[id].uses].operation, |a| {
+        &a.assignment.operation
+    });
     let command = |argv: &[String]| {
         if full {
             command_line(argv)
