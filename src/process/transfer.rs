@@ -41,9 +41,14 @@ pub(crate) fn client(
     Ok(cmd)
 }
 
-pub(crate) fn send(path: &Path, target: Destination, handoff: Option<&str>) -> io::Error {
+pub(crate) fn send(
+    path: &Path,
+    target: Destination,
+    handoff: Option<&str>,
+    args: Vec<std::ffi::OsString>,
+) -> io::Error {
     match selected(path, target, handoff) {
-        Ok(mut command) => command.arg("--").args(std::env::args_os().skip(1)).exec(),
+        Ok(mut command) => command.arg("--").args(args).exec(),
         Err(e) => e,
     }
 }

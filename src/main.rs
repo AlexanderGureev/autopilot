@@ -667,7 +667,12 @@ impl Host for Client {
             build: copy.build,
             request,
         };
-        let error = process::transfer::send(&copy.path, target, Some(&handoff));
+        let error = process::transfer::send(
+            &copy.path,
+            target,
+            Some(&handoff),
+            std::env::args_os().skip(1).collect(),
+        );
         installation::release_handoff(&handoff);
         Error::build(error)
     }
@@ -675,9 +680,12 @@ impl Host for Client {
     fn forward(&self, entry: &Entry, _: &std::fs::File) -> Error {
         let a = &entry.address;
         let error = match installation::open(&a.build) {
-            Ok(binary) => {
-                process::transfer::send(&binary.path, Destination::Saved(entry.clone()), None)
-            }
+            Ok(binary) => process::transfer::send(
+                &binary.path,
+                Destination::Saved(entry.clone()),
+                None,
+                cli::addressed(std::env::args_os().skip(1).collect(), &a.id),
+            ),
             Err(e) => e,
         };
         Error::build(owner_error(&a.id, &a.build, error))

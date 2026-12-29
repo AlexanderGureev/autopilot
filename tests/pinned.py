@@ -86,6 +86,15 @@ def variant(root, cli, version):
     )
     storage.write_text(text)
 
+    # A setting of the project that this build does not know.
+    settings = source / "src/core/source.rs"
+    text = settings.read_text()
+    assert text.count("    pub milestones: Vec<Milestone>,") == 1
+    settings.write_text(text.replace(
+        "    pub milestones: Vec<Milestone>,",
+        '    #[serde(rename = "otherMilestones")]\n    pub milestones: Vec<Milestone>,',
+    ))
+
     # Incompatible private process receipts under attempts/*/result.
     receipt_rs = source / "src/app/receipt.rs"
     text = receipt_rs.read_text()
@@ -1532,13 +1541,19 @@ def queue():
     assert result["runId"] == run_id and result["build"]["version"] == old
     assert effects.read_text().splitlines() == ["ask", "done"]
 
+    # The new CLI has chosen the run, so its older owner needs no setting of today.
+    config = path / "autopilot.toml"
+    source = config.read_text()
+    config.write_text(source + '\n[[milestones]]\nevery=2\nworkflow="checks"\n')
+    for cmd in ("status", "inbox"):
+        assert run(path, cmd)["runId"] == run_id
+    config.write_text(source)
+
     pending = run(path, "add", "--workflow", "ask")["runId"]
     run(path, "remove", "J1")
     switch(old)
     assert run(path, "add", "--workflow", "ask")["runId"] == pending
     run(path, "remove", "J2")
-    config = path / "autopilot.toml"
-    source = config.read_text()
     config.write_text("broken")
     for _ in range(2):
         cancelled = run(path, "cancel", "--run", pending)
@@ -1569,13 +1584,13 @@ def queue():
 
 
 def transfer():
-    # Delay the second Git scope probe (in the owner) with the exact ID
-    # already in transit. No product-only test hook or public selector.
+    # Delay the owner's repository check after selection. A command forwarded
+    # by ID checks the saved base without looking up the branch again.
     path = project("transfer", True)
     shim = root / "git"
     shim.write_text("""#!/bin/sh
 case "$*" in
-  *--show-toplevel*)
+  *--git-common-dir*)
     if [ -e "$HOME/second" ]; then
         mv "$HOME/second" "$HOME/held"
         while [ -e "$HOME/held" ]; do sleep .01; done

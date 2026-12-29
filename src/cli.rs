@@ -465,6 +465,30 @@ pub(crate) struct Decision {
     reject: bool,
 }
 
+// The run is already chosen. By its ID the owner finds it again without
+// autopilot.toml, which may have settings that are newer than the owner.
+pub(crate) fn addressed(mut args: Vec<std::ffi::OsString>, run: &str) -> Vec<std::ffi::OsString> {
+    let given = |name: &str| {
+        args.iter().take_while(|a| *a != "--").any(|a| {
+            let a = a.to_string_lossy();
+            a == name || a.strip_prefix(name).is_some_and(|v| v.starts_with('='))
+        })
+    };
+    let command = args
+        .iter()
+        .position(|a| !a.to_string_lossy().starts_with('-'));
+    if let Some(at) = command
+        && !given("--run")
+        && !given("--workflow")
+        && Args::command()
+            .find_subcommand(&args[at])
+            .is_some_and(|c| c.get_arguments().any(|a| a.get_long() == Some("run")))
+    {
+        args.splice(at + 1..at + 1, ["--run".into(), run.into()]);
+    }
+    args
+}
+
 impl Decision {
     pub fn read(self) -> Result<crate::app::Answer, crate::app::Error> {
         use crate::app::Answer;
