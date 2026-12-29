@@ -212,6 +212,10 @@ fn manual(prompt: &str) -> Add {
 fn ranked(c: &Catalog) -> Result<(), Message> {
     let reply = program(&[("Z-101", "Fix checkout"), ("A-20", "Fix search")]);
     let mut s = local(c);
+    import(&mut s, c, &Inventory::default(), manual("first"))?;
+    clients::definitions(&s)?;
+
+    let mut s = local(c);
     import(&mut s, c, &program(&[]), choose("jira", &[]))?;
     ensure(s.history.is_empty(), "an empty reply created a run")?;
     let mut chosen = s.clone();

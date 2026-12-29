@@ -248,8 +248,9 @@ out = { from = "n.out" }
     # Reject executor calling sync before Git or writes.
     (proj / "autopilot.toml").write_text(f'version = 2\n[packages]\nresearch = {{ git = "{https_url}" }}\n')
     exec_env = dict(env, AUTOPILOT_ROLE="executor")
-    err = ap(proj, exec_env, "sync", code=2)
-    assert err["error"]["code"] == "invalid_request", err
+    for args in [("sync",), ("sync", "--dry-run")]:
+        err = ap(proj, exec_env, *args, code=2)
+        assert err["error"]["code"] == "invalid_request", err
     assert not (proj / "autopilot.lock").exists() and not (proj / "autopilot.vendor").exists()
 
     # First sync without rev on branch stable + tagged bare repo.
@@ -259,7 +260,12 @@ research = {{ git = "{https_url}" }}
 docs = {{ git = "file://{docs_bare}", rev = "v1.2.0" }}
 """)
     sync_schema = ap(proj, env, "get", "sync")["data"]["resultSchema"]
+    # A preview of the first installation fetches the packages and leaves no trace in the project.
+    planned = ap(proj, env, "sync", "--dry-run")["data"]
+    assert planned["dryRun"] is True and planned["changed"] is True and planned["previous"] == {}
+    assert sorted(p.name for p in proj.iterdir()) == ["autopilot.toml"]
     first = ap(proj, env, "sync")
+    assert first["data"]["dryRun"] is False and first["data"]["packages"] == planned["packages"]
     assert first["data"]["changed"] is True
     assert first["data"]["removed"] == []
     assert first["data"]["packages"]["research"] == {"commit": c1, "sha256": expected_digest(research_files_v1)}
@@ -318,8 +324,23 @@ docs = {{ git = "file://{docs_bare}", rev = "v1.2.0" }}
     (research / "untracked.txt").unlink()
     (research / "sub/nested.txt").write_bytes(b"v2-stable\n")
     c2 = commit_all(research, "v2 on stable")
+
+    def snapshot():
+        return {str(p.relative_to(proj)): (p.stat().st_ino, p.stat().st_mtime_ns) for p in proj.rglob("*")}
+
+    before = snapshot()
+    planned = ap(proj, env, "sync", "--dry-run")["data"]
+    assert planned["changed"] is True and planned["removed"] == []
+    assert planned["previous"] == back_head["data"]["packages"]
+    assert planned["packages"]["research"]["commit"] == c2
+    assert planned["packages"]["docs"] == planned["previous"]["docs"]
+    planned_text, _ = ap(proj, env, "sync", "--dry-run", json_mode=False)
+    assert "Nothing was written" in planned_text and f"previous commit {c1}" in planned_text, planned_text
+    assert snapshot() == before, "a preview must not touch the project"
     adv = ap(proj, env, "sync")
     assert adv["data"]["changed"] is True
+    assert adv["data"]["packages"] == planned["packages"] and adv["data"]["previous"] == planned["previous"]
+    assert ap(proj, env, "sync", "--dry-run")["data"]["changed"] is False
     assert adv["data"]["packages"]["research"]["commit"] == c2
     assert (proj / "autopilot.vendor/research/sub/nested.txt").read_bytes() == b"v2-stable\n"
 
@@ -577,8 +598,12 @@ hung = {{ git = "https://git.example.org/team/hang.git" }}
 
     # Remove last declaration -> removes autopilot.vendor/research and autopilot.lock, keeps vendor/research and autopilot.vendor/other!
     (proj / "autopilot.toml").write_text("version = 2\n")
+    planned = ap(proj, env, "sync", "--dry-run")["data"]
+    assert planned["changed"] is True and planned["removed"] == ["research"]
+    assert (proj / "autopilot.vendor/research").is_dir()
     removed = ap(proj, env, "sync")
-    assert removed["data"] == {"changed": True, "packages": {}, "removed": ["research"]}
+    assert (removed["data"]["changed"], removed["data"]["packages"], removed["data"]["removed"]) == (True, {}, ["research"])
+    assert list(removed["data"]["previous"]) == ["research"]
     assert not (proj / "autopilot.lock").exists()
     assert not (proj / "autopilot.vendor/research").exists()
     assert (foreign / "keep.txt").read_text() == "foreign-keep"
@@ -627,6 +652,9 @@ b = {{ git = "file://{r4}" }}
     }))
     # While interrupted journal exists, reader MUST refuse mixed state!
     assert ap(proj, env, "plan", "--workflow", "a.w", code=2)["error"]["code"] == "invalid_project"
+    # Only a real sync repairs an interrupted publication.
+    assert ap(proj, env, "sync", "--dry-run", code=2)["error"]["code"] == "version_conflict"
+    assert (proj / "autopilot.vendor/.sync.journal").exists()
     # Repeat sync cleanly finishes publication to pure V2!
     recovered = ap(proj, env, "sync")
     assert recovered["data"]["changed"] is True
@@ -759,7 +787,8 @@ uses = "team.review@1"
 
     source.write_text(config.replace("[agents.reviewer]", "[agents.other]"))
     commit_all(repo, "Unknown local agent")
-    message = ap(proj, env, "sync", code=2)["error"]["message"]
+    message = ap(proj, env, "sync", "--dry-run", code=2)["error"]["message"]
+    assert message == ap(proj, env, "sync", code=2)["error"]["message"], message
     assert "team/autopilot.toml" in message and 'available ["other"]' in message, message
     source.write_text('version=2\n[operations."review@1"]\nkind="agent"\nexecutor="codex"\ninstruction="Review"')
     commit_all(repo, "Old syntax")

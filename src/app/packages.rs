@@ -54,9 +54,14 @@ impl LockedPackage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SyncResult {
+    // With it changed, packages and removed describe what a sync would do.
+    pub dry_run: bool,
     pub changed: bool,
     pub packages: Map<PackageInfo>,
+    // The packages of autopilot.lock before the command.
+    pub previous: Map<PackageInfo>,
     pub removed: Vec<String>,
 }
 
@@ -1151,8 +1156,21 @@ pub(crate) fn sync(
     read_project: impl Fn() -> Result<(String, Map<String>), Error>,
     fetch: impl Fn(&str, &str, FetchTarget<'_>, &Path) -> Result<FetchedPackage, Error>,
     validate_catalog: impl Fn(&Sources) -> Result<(), Error>,
+    dry_run: bool,
 ) -> Result<SyncResult, Error> {
-    let recovered = recover_if_needed(root)?;
+    // A preview reads a finished publication and leaves the repair of an
+    // interrupted one to a real sync.
+    let (reading, recovered) = if dry_run {
+        let reading = open_shared_sync_lock(root)?;
+        if journal_exists(root)? {
+            return Err(Error::Conflict(msg!(
+                "Another package sync was interrupted. Repeat ap sync."
+            )));
+        }
+        (reading, None)
+    } else {
+        (None, recover_if_needed(root)?)
+    };
     let recovered_any = recovered.is_some();
 
     let (raw_project, workflows) = read_project()?;
@@ -1161,8 +1179,10 @@ pub(crate) fn sync(
 
     if project.packages.is_empty() && previous.is_none() {
         return Ok(SyncResult {
+            dry_run,
             changed: recovered_any,
             packages: Map::new(),
+            previous: Map::new(),
             removed: recovered.unwrap_or_default(),
         });
     }
@@ -1170,14 +1190,28 @@ pub(crate) fn sync(
     let vendor = root.join(VENDOR_DIR);
     let previous_lock_raw = previous.as_ref().map(|(text, _)| text.clone());
     let previous_lock = previous.as_ref().map(|(_, lock)| lock);
+    let previous_packages: Map<PackageInfo> = previous_lock
+        .into_iter()
+        .flat_map(|lock| &lock.packages)
+        .map(|(name, locked)| (name.clone(), locked.info()))
+        .collect();
     let local_states = inspect_local_copies(&vendor, &project, previous_lock)?;
+    // Nobody waits for the network.
+    drop(reading);
 
     let mut stage_guard = StageGuard {
         dir: None,
         _lock: None,
     };
     let mut stage_name = None::<String>;
+    let scratch = dry_run
+        .then(tempfile::tempdir)
+        .transpose()
+        .map_err(Error::io)?;
     let mut ensure_stage = || -> Result<PathBuf, Error> {
+        if let Some(dir) = &scratch {
+            return Ok(dir.path().to_owned());
+        }
         if let Some(dir) = &stage_guard.dir {
             return Ok(dir.clone());
         }
@@ -1351,11 +1385,22 @@ pub(crate) fn sync(
 
     let lock_changed = next_lock_text != previous_lock_raw;
     let files_changed = !add.is_empty() || !replace.is_empty() || !removed.is_empty();
+    if dry_run {
+        return Ok(SyncResult {
+            dry_run,
+            changed: lock_changed || files_changed,
+            packages: result_packages,
+            previous: previous_packages,
+            removed,
+        });
+    }
     if !lock_changed && !files_changed {
         drop(stage_guard);
         return Ok(SyncResult {
+            dry_run,
             changed: recovered_any,
             packages: result_packages,
+            previous: previous_packages,
             removed: recovered.unwrap_or_default(),
         });
     }
@@ -1414,8 +1459,10 @@ pub(crate) fn sync(
     let mut all_removed: BTreeSet<String> = recovered.into_iter().flatten().collect();
     all_removed.extend(removed);
     Ok(SyncResult {
+        dry_run,
         changed: true,
         packages: result_packages,
+        previous: previous_packages,
         removed: all_removed.into_iter().collect(),
     })
 }

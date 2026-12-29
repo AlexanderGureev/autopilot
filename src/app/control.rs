@@ -425,7 +425,7 @@ pub(crate) enum Reply {
     Retry(Box<RetryProposal>),
     Switched(Box<Switched>),
     Question(Box<super::view::QuestionView>),
-    Queue(Box<super::view::QueueView>),
+    Queue(Box<super::view::QueueReading>),
     Available(super::sources::Available),
     // Only for a control inside a driver or an observer, which has to poll.
     Reading(Box<Intake>),
@@ -567,6 +567,7 @@ pub(crate) struct Operator<'a, H> {
 struct Selected {
     current: Option<(String, Session)>,
     previous: Option<String>,
+    definitions_changed: bool,
 }
 
 // An open queue or the draft of a new one, with the definitions it uses.
@@ -575,6 +576,7 @@ struct Place<D> {
     id: String,
     session: Session,
     catalog: Catalog,
+    definitions_changed: bool,
     previous: Option<String>,
     root: String,
     target: Option<Target>,
@@ -713,6 +715,7 @@ impl<H: Host> Operator<'_, H> {
                 return Ok(Selected {
                     current: None,
                     previous,
+                    definitions_changed: false,
                 });
             }
         };
@@ -773,13 +776,14 @@ impl<H: Host> Operator<'_, H> {
                 )));
             }
         }
+        let mut definitions_changed = false;
         if !matches!(usage, Use::Switch { .. })
             && (!by_id || usage == Use::Control)
             && !session.closed()
             && read.is_none()
             && let Some(q) = &session.plan.queue
         {
-            let changed = match self.host.sources() {
+            definitions_changed = match self.host.sources() {
                 Ok(current) => session.definitions_changed(&q.catalog, &current, |name| {
                     let command = if name.starts_with('-') {
                         format!("ap switch --from={name} -- {name}")
@@ -797,7 +801,7 @@ impl<H: Host> Operator<'_, H> {
                     true
                 }
             };
-            if changed {
+            if definitions_changed {
                 self.host.warn(&msg!(
                     "Queue {id} uses the saved autopilot.toml and workflows. For new definitions use ap cancel --run {id}, then add the jobs again.",
                     id = &a.id
@@ -832,6 +836,7 @@ impl<H: Host> Operator<'_, H> {
         Ok(Selected {
             current: Some((a.id.clone(), session)),
             previous: None,
+            definitions_changed,
         })
     }
 
@@ -1498,6 +1503,7 @@ impl<H: Host> Operator<'_, H> {
             id,
             session,
             catalog,
+            definitions_changed: selected.definitions_changed,
             previous: selected.previous,
             root,
             target,
@@ -1532,6 +1538,7 @@ impl<H: Host> Operator<'_, H> {
             id,
             mut session,
             catalog,
+            definitions_changed,
             previous,
             root,
             target,
@@ -1547,7 +1554,10 @@ impl<H: Host> Operator<'_, H> {
                 let live = !session.history.is_empty()
                     && db.refresh(&id, &mut session).map_err(Error::Storage)?;
                 let snapshot = session.summary(&id, live, super::now().map_err(Error::Runtime)?);
-                return Ok(Reply::Queue(Box::new(snapshot.into_queue())));
+                let queue = snapshot.into_queue();
+                return Ok(Reply::Queue(Box::new(
+                    queue.reading(&catalog, definitions_changed),
+                )));
             }
             Task::Plan => {
                 let plan = session.state.project(session.pinned);

@@ -232,7 +232,7 @@ pub(crate) fn execute(
             let text = format!("{}\n{values}", summary(locale, &data.status, false));
             return Ok((code, Value::String(text)));
         }
-        Reply::Queue(data) if !machine => Value::String(observation::queue(locale, &data)),
+        Reply::Queue(data) if !machine => Value::String(observation::queue(locale, &data.queue)),
         Reply::Queue(data) => json!(data),
         Reply::Snapshot(data) if cancel && machine => json!({"status": data}),
         Reply::Snapshot(data) => state(locale, machine, &data, ""),

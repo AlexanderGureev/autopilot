@@ -87,7 +87,7 @@ pub(crate) fn result(command: &str) -> Option<Value> {
         "logs" => {
             json!({"anyOf":[generator.subschema_for::<Line>(),generator.subschema_for::<Vec<Line>>()] })
         }
-        "queue" => json!(generator.subschema_for::<super::view::QueueView>()),
+        "queue" => json!(generator.subschema_for::<super::view::QueueReading>()),
         "wait" | "watch" | "pause" | "stop" => json!(generator.subschema_for::<Summary>()),
         "run" => json!(generator.subschema_for::<Report>()),
         "available" => json!(generator.subschema_for::<super::sources::Available>()),

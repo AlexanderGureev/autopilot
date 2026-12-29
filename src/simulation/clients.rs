@@ -28,6 +28,8 @@ struct Client<'a> {
     live: bool,
     inventory: Option<&'a Inventory>,
     agents: Option<&'a str>,
+    // The project as it is now, when it has moved on from the queue.
+    current: Option<&'a crate::app::Sources>,
     // What another client does while this one reads its source.
     meanwhile: Option<&'a dyn Fn() -> Change>,
 }
@@ -43,6 +45,7 @@ impl<'a> Client<'a> {
             live: false,
             inventory: None,
             agents: None,
+            current: None,
             meanwhile: None,
         }
     }
@@ -843,7 +846,8 @@ impl Host for Client<'_> {
     }
 
     fn sources(&self) -> Result<crate::app::Sources, Error> {
-        Ok(self.project.queue.as_ref().unwrap().catalog.clone())
+        let saved = &self.project.queue.as_ref().unwrap().catalog;
+        Ok(self.current.unwrap_or(saved).clone())
     }
 
     fn scope(&self, _: &str) -> Result<Target, Error> {
@@ -1012,6 +1016,59 @@ pub(super) fn confirm(
     }
     if preview.after() != actual.after() || screen.journal.borrow().records.len() != version + 1 {
         return Err("preview differs from committed revision".into());
+    }
+    Ok(())
+}
+
+// The queue goes on with its saved sources and says when the project has
+// others. Agents have a command of their own, so their edits do not count.
+pub(super) fn definitions(s: &Session) -> Result<(), Message> {
+    let store = RefCell::new(Memory::snapshot(s));
+    let build = Build {
+        version: "local".into(),
+        sha256: "fixture".into(),
+    };
+    let saved = &s.plan.queue.as_ref().unwrap().catalog;
+    let names = Catalog::read_sources(saved)?.config.sources;
+    let read = |current: &crate::app::Sources| {
+        let client = Client {
+            current: Some(current),
+            ..Client::new(&store, &build, &s.plan)
+        };
+        let mut run_id = None;
+        let mut operator = Operator {
+            host: &client,
+            run_id: &mut run_id,
+            observed: None,
+            outbox: None,
+        };
+        let reply = operator.execute(Request::Queue, |_, _| crate::app::Monitor::Batch, || {})?;
+        let Reply::Queue(data) = reply else {
+            return Err(Message::from("missing queue"));
+        };
+        let data = super::public("queue", &data)?;
+        if data["sources"] != serde_json::json!(names.keys().collect::<Vec<_>>()) {
+            return Err(format!("sources of another project: {data}").into());
+        }
+        Ok(data["definitionsChanged"] == true)
+    };
+
+    let edited = |change: &dyn Fn(&mut crate::app::Sources)| {
+        let mut next = saved.clone();
+        change(&mut next);
+        read(&next)
+    };
+    let other =
+        "\n[sources.later]\nadapter = \"files\"\ndirectory = \"later\"\nworkflow = \"read\"\n";
+    let agent = "\n[agents.later]\nexecutor = \"codex\"\n";
+    let found = [
+        edited(&|_| ())?,
+        edited(&|c| c.project.push_str(agent))?,
+        edited(&|c| c.project.push_str(other))?,
+        edited(&|c| c.workflows.values_mut().for_each(|text| text.push('\n')))?,
+    ];
+    if found != [false, false, true, true] {
+        return Err(format!("changed definitions reported as {found:?}").into());
     }
     Ok(())
 }

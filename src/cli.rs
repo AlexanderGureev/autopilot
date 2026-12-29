@@ -73,7 +73,11 @@ pub(crate) enum Command {
 
     /// Synchronize declared Git packages into autopilot.vendor and autopilot.lock
     #[command(after_help = "ap sync")]
-    Sync,
+    Sync {
+        /// Check for new versions over the network without changing the project
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Open the live gallery or run one offline example by name
     #[command(after_help = "ap demo")]
@@ -823,6 +827,11 @@ pub(crate) fn sync(locale: &Locale, data: &crate::app::packages::SyncResult) -> 
         } else {
             tr!(locale, "Packages are up to date. Nothing changed.")
         }
+    } else if data.dry_run {
+        tr!(
+            locale,
+            "ap sync would change the packages. Nothing was written."
+        )
     } else if data.packages.is_empty() {
         tr!(locale, "Removed all managed packages.")
     } else {
@@ -837,15 +846,26 @@ pub(crate) fn sync(locale: &Locale, data: &crate::app::packages::SyncResult) -> 
             info.rev.as_deref(),
         );
         write!(text, "\n{line}").unwrap();
+        if let Some(old) = data.previous.get(name)
+            && old.commit != info.commit
+        {
+            let commit = &old.commit;
+            write!(
+                text,
+                "  ·  {}",
+                tr!(locale, "previous commit {commit}", commit)
+            )
+            .unwrap();
+        }
     }
     if !data.removed.is_empty() {
         let names = data.removed.join(", ");
-        write!(
-            text,
-            "\n{}",
+        let line = if data.dry_run {
+            tr!(locale, "To be removed  {names}", names)
+        } else {
             tr!(locale, "Removed packages  {names}", names)
-        )
-        .unwrap();
+        };
+        write!(text, "\n{line}").unwrap();
     }
     text
 }

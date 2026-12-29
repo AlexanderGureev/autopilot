@@ -359,6 +359,27 @@ pub(crate) struct QueueView {
     pub advice: Advice,
 }
 
+// Only a reading of the queue itself also tells which definitions add and
+// available will use.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueueReading {
+    #[serde(flatten)]
+    pub queue: QueueView,
+    pub sources: Vec<String>,
+    pub definitions_changed: bool,
+}
+
+impl QueueView {
+    pub fn reading(self, catalog: &super::Catalog, definitions_changed: bool) -> QueueReading {
+        QueueReading {
+            queue: self,
+            sources: catalog.config.sources.keys().cloned().collect(),
+            definitions_changed,
+        }
+    }
+}
+
 impl Summary {
     pub fn admitted(&self) -> impl Iterator<Item = &str> {
         self.executors

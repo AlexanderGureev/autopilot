@@ -129,7 +129,7 @@ Set `reuse = true` only on deterministic `external` operations in a `local` queu
 
 ### Git packages
 
-Declare trusted projects in `[packages]` and run `ap sync`. Share `autopilot.lock` and `autopilot.vendor/` with the project for offline use. Only operations and workflows are imported. See `ap get examples packages`.
+Declare trusted projects in `[packages]` and run `ap sync`. To see new versions first, run `ap sync --dry-run`. An open queue keeps the versions it was created with. Share `autopilot.lock` and `autopilot.vendor/` with the project for offline use. Only operations and workflows are imported. See `ap get examples packages`.
 
 ## Agents and required checks
 

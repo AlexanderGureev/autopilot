@@ -179,7 +179,7 @@ unstarted = "A temporary refusal before the program starts. Only with this cause
 
 [commands.queue]
 read = "For general diagnostics use status --run ID from nextRead. There is no ID before the first write. A started queue without jobs waits for add or cancel --run ID."
-result = "The contents of the current queue by priority. revision numbers the changes of the queue, generation the assignments of a job. dependencies sets the required links, audits shows the groups, order lists job and audit IDs as their commits enter the Git series. progress of each row has an address and the explanation that is available."
+result = "The contents of the current queue by priority. revision numbers the changes of the queue, generation the assignments of a job. sources names the sources that add and available take, definitionsChanged means that autopilot.toml, workflows or packages differ from the saved ones of this queue. dependencies sets the required links, audits shows the groups, order lists job and audit IDs as their commits enter the Git series. progress of each row has an address and the explanation that is available."
 
 [commands.remove]
 options = """
@@ -242,7 +242,8 @@ result = "Interrupt the current steps and keep the run open. After release use a
 [commands.sync]
 lock = "Generates autopilot.lock (format 1) with sourceSha256, full commit, package sha256 and optional rev, and materializes verified files into autopilot.vendor/<name>/. Local edits, unknown directories, symlinks, submodules, .git entries and nested packages are refused without overwriting files. Never looks in vendor/."
 packages = "Declare trusted Git repositories in [packages] of autopilot.toml with git (https:// or file://, without credentials, query or fragment) and optional rev (commit SHA, tag or refs/tags/NAME, or refs/heads/NAME). Without rev each sync resolves source HEAD. Explicit branches follow their current tip; pinned commits and tags reuse intact local copies offline."
-result = "In --json returns changed, packages (commit, sha256 and optional rev) and removed (sorted). Checks the whole unified catalog before replacing files. Exits with 2 on invalid_project, version_conflict or executor invalid_request; 1 on git, missing_tool, io or runtime (interruption). Catalogue reads (plan, run, get operations, get workflows, simulate) verify autopilot.lock and autopilot.vendor locally without network or Git."
+preview = "ap sync --dry-run fetches the declared versions into a temporary directory, checks the whole catalog with them and writes nothing to the project. Compare packages with previous by name, a different commit is a new version. An open queue keeps the versions it was created with, see definitionsChanged in ap queue --json."
+result = "In --json returns dryRun, changed, packages (commit, sha256 and optional rev), previous (the same from autopilot.lock before the command) and removed (sorted). Checks the whole unified catalog before replacing files. Exits with 2 on invalid_project, version_conflict or executor invalid_request; 1 on git, missing_tool, io or runtime (interruption). Catalogue reads (plan, run, get operations, get workflows, simulate) verify autopilot.lock and autopilot.vendor locally without network or Git."
 
 [commands.update]
 channel = "Keep the current channel or select stable (Latest) or nightly (experimental). Check autopilot --version."

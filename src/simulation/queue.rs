@@ -4316,7 +4316,10 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
 
     let mut s = empty(c);
     ensure(
-        super::public("queue", s.summary("run", false, 0).into_queue())?["resolution"]
+        super::public(
+            "queue",
+            s.summary("run", false, 0).into_queue().reading(c, false),
+        )?["resolution"]
             .as_str()
             .unwrap()
             .contains("add --workflow"),
@@ -4333,7 +4336,12 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
         },
     )?;
     check_mode(&s, "normal")?;
-    let queue = super::public("queue", s.summary("run", false, s.time()).into_queue())?;
+    let queue = super::public(
+        "queue",
+        s.summary("run", false, s.time())
+            .into_queue()
+            .reading(c, false),
+    )?;
     ensure(
         queue["nextRead"] == json!(["status", "--run", "run", "--json"])
             && queue.get("waits").is_none()
@@ -4487,7 +4495,9 @@ pub(super) fn control(c: &Catalog, seed: u64) -> Result<Session, Message> {
     )?;
     let rows = super::public(
         "queue",
-        s.summary("run", true, s.time() + 5000).into_queue(),
+        s.summary("run", true, s.time() + 5000)
+            .into_queue()
+            .reading(c, false),
     )?;
     ensure(
         rows["jobs"][0]["progress"]

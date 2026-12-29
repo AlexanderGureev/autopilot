@@ -151,7 +151,7 @@ fn execute(
                 },
             ))
         }
-        Command::Sync => {
+        Command::Sync { dry_run } => {
             control::authorize(executor())?;
             let own = match &host.invocation {
                 Invocation::Managed(binary) => {
@@ -169,6 +169,7 @@ fn execute(
                     })
                 },
                 |sources| validate_catalog(sources).map(|_| ()),
+                dry_run,
             )?;
             Ok((
                 0,

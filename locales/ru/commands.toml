@@ -179,7 +179,7 @@ unstarted = "Временный отказ до старта программы.
 
 [commands.queue]
 read = "Для общей диагностики используйте status --run ID из nextRead. До первой записи ID нет. Начатая очередь без задач ждёт add или cancel --run ID."
-result = "Состав текущей очереди по приоритету. revision нумерует изменения очереди, generation — назначения задания. dependencies задаёт обязательные связи, audits показывает группы, order — ID заданий и аудитов в порядке приёмки их коммитов в Git-серию. В progress каждой строки есть адрес и доступное пояснение."
+result = "Состав текущей очереди по приоритету. revision нумерует изменения очереди, generation — назначения задания. sources перечисляет источники для add и available, definitionsChanged означает, что autopilot.toml, workflows или пакеты отличаются от сохранённых в этой очереди. dependencies задаёт обязательные связи, audits показывает группы, order — ID заданий и аудитов в порядке приёмки их коммитов в Git-серию. В progress каждой строки есть адрес и доступное пояснение."
 
 [commands.remove]
 options = """
@@ -242,7 +242,8 @@ result = "Прерывает текущие шаги и оставляет за�
 [commands.sync]
 lock = "Генерирует autopilot.lock (формат 1) с sourceSha256, полным commit, sha256 пакета и необязательным rev и материализует проверенные файлы в autopilot.vendor/<имя>/. Локальные правки, неизвестные каталоги, симлинки, подмодули, компоненты .git и вложенные пакеты отклоняются без перезаписи файлов. Каталог vendor/ не затрагивается."
 packages = "Объявите доверенные Git-репозитории в [packages] файла autopilot.toml с полем git (https:// или file:// без реквизитов, запроса и фрагмента) и необязательным rev (хеш коммита, тег или refs/tags/NAME, либо refs/heads/NAME). Без rev каждый sync разрешает HEAD источника. Явная ветка берёт текущую вершину; закреплённые коммиты и теги используют целую локальную копию офлайн."
-result = "В --json возвращает changed, packages (commit, sha256 и необязательный rev) и removed (по алфавиту). Проверяет весь единый каталог до замены файлов. Код 2 — invalid_project, version_conflict или invalid_request для исполнителя; код 1 — git, missing_tool, io или runtime при прерывании. Обычное чтение (plan, run, get operations, get workflows, simulate) сверяет autopilot.lock и autopilot.vendor локально без сети и Git."
+preview = "ap sync --dry-run получает объявленные версии во временный каталог, проверяет с ними весь каталог и ничего не пишет в проект. Сравните packages и previous по именам, другой commit означает новую версию. Открытая очередь остаётся на версиях, с которыми создана, см. definitionsChanged в ap queue --json."
+result = "В --json возвращает dryRun, changed, packages (commit, sha256 и необязательный rev), previous (то же из autopilot.lock до команды) и removed (по алфавиту). Проверяет весь единый каталог до замены файлов. Код 2 — invalid_project, version_conflict или invalid_request для исполнителя; код 1 — git, missing_tool, io или runtime при прерывании. Обычное чтение (plan, run, get operations, get workflows, simulate) сверяет autopilot.lock и autopilot.vendor локально без сети и Git."
 
 [commands.update]
 channel = "Сохраняет текущий канал. Можно выбрать stable (Latest) или nightly (экспериментальные сборки). Проверьте autopilot --version."

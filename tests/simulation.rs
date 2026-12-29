@@ -5523,11 +5523,16 @@ id="audit""#)
         &dir.cli(&["get", "queue"], 0)["data"]["resultSchema"],
         &before,
     );
+    // The status of a run is read from any directory, so only the queue is
+    // compared with the project around it.
+    let own = ["nextRead", "sources", "definitionsChanged"];
     for (field, value) in before["data"].as_object().unwrap() {
-        if field != "nextRead" {
+        if !own.contains(&field.as_str()) {
             assert_eq!(*value, status["data"][field]);
         }
     }
+    assert_eq!(before["data"]["sources"], json!(["specs"]));
+    assert_eq!(before["data"]["definitionsChanged"], false);
     assert_eq!(
         before["data"]["nextRead"],
         json!(["status", "--run", id, "--json"])
@@ -6084,7 +6089,9 @@ rev = "v1.0.0"
             "version": 2,
             "command": "sync",
             "data": {
+                "dryRun": true,
                 "changed": true,
+                "previous": {"beta": {"commit": commit_a, "sha256": beta_sha, "rev": "v1.0.0"}},
                 "packages": {
                     "alpha": {"commit": commit_a, "sha256": alpha_sha},
                     "beta": {"commit": commit_b, "sha256": beta_sha, "rev": "v1.0.0"}
@@ -6483,6 +6490,6 @@ commit = { from = "ship.commit" }
     );
     assert_eq!(
         plain.cli(&["sync"], 0)["data"],
-        json!({"changed": false, "packages": {}, "removed": []})
+        json!({"dryRun": false, "changed": false, "previous": {}, "packages": {}, "removed": []})
     );
 }
