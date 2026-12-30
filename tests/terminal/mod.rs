@@ -83,9 +83,22 @@ impl Terminal {
     // The cursor reset must follow the prompt, even across separate reads.
     #[track_caller]
     fn expect_frame(&mut self, text: &str) -> String {
-        self.expect_matching(text, |seen| {
+        self.expect_through(text, FRAME_END)
+    }
+
+    // The gallery ignores Enter during a partial repaint. The footer must
+    // belong to the selected card, even when several arrows arrive together.
+    #[track_caller]
+    fn gallery_card(&mut self, keys: &[u8], selected: &str) -> String {
+        self.input.write_all(keys).unwrap();
+        self.expect_through(selected, "q Quit")
+    }
+
+    #[track_caller]
+    fn expect_through(&mut self, text: &str, tail: &str) -> String {
+        self.expect_matching(&format!("{text} .. {tail}"), |seen| {
             seen.split_once(text)
-                .is_some_and(|(_, rest)| rest.contains(FRAME_END))
+                .is_some_and(|(_, rest)| rest.contains(tail))
         })
     }
 
@@ -2308,23 +2321,16 @@ pub(super) fn gallery() {
     key(&mut tty, b"q", "Live demos");
     assert_eq!(cli(&feature, &["status"])["runId"], id);
 
-    let issues_card = key(&mut tty, b"\x1b[B\x1b[B", "› issues");
-    if !issues_card
-        .split_once("› issues")
-        .unwrap()
-        .1
-        .contains("q Quit")
-    {
-        tty.expect("q Quit");
-    }
+    tty.gallery_card(b"\x1b[B\x1b[B", "› issues");
     // One Enter, without a preview, starts the second project.
     key(&mut tty, b"\r", "Z-101");
     key(&mut tty, b"q", "Live demos");
     let issues = project("issues");
     let other = cli(&issues, &["status"]);
     assert_ne!(other["runId"], id);
-    key(&mut tty, b"\x1b[A\x1b[A", "› feature");
-    key(&mut tty, b"\r", "Quit");
+    tty.gallery_card(b"\x1b[A\x1b[A", "› feature");
+    tty.input.write_all(b"\r").unwrap();
+    tty.expect_frame("p Continue");
     tty.input.write_all(b"p").unwrap();
     until(|| cli(&feature, &["status"])["data"]["state"] == "running");
     key(&mut tty, b"q", "Live demos");
@@ -2361,7 +2367,7 @@ pub(super) fn gallery() {
     key(&mut tty, b"i", "/artifacts/");
     key(&mut tty, b"\x1b", "f View files");
     key(&mut tty, b"w", "Quit");
-    key(&mut tty, b"q", "Live demos");
+    tty.gallery_card(b"q", "Live demos");
     key(&mut tty, b"\r", "Detach");
     key(&mut tty, b"q", "Live demos");
     let again = cli(&feature, &["status"]);
@@ -2443,7 +2449,7 @@ pub(super) fn gallery() {
         updated.contains("The queue changed") && !updated.contains("Enter Start"),
         "{updated}"
     );
-    let list = key(&mut tty, b"\x1b", "Enter Open");
+    let list = tty.gallery_card(b"\x1b", "Enter Open");
     assert!(list.contains("Incomplete queue") && !list.contains("ap run"));
     key(&mut tty, b"\r", "Incomplete queue");
     let partial = cli(&issues, &["status"]);
@@ -2486,10 +2492,7 @@ pub(super) fn gallery() {
     key(&mut tty, b"p", "research × N");
     key(&mut tty, b"\x1b", "Live demos");
     key(&mut tty, b"h", "No runs yet");
-    let list = key(&mut tty, b"q", "Live demos");
-    if !list.split_once("Live demos").unwrap().1.contains("q Quit") {
-        tty.expect("q Quit");
-    }
+    tty.gallery_card(b"q", "Live demos");
 
     key(&mut tty, b"\r", "research/0");
     key(&mut tty, b"\r", "cli-alpha | 60 USD/month | 5 x 12");
@@ -2531,7 +2534,7 @@ pub(super) fn gallery() {
     key(&mut tty, b"\x1b[A", "› competitors");
     key(&mut tty, b"p", "research × N");
     key(&mut tty, b"\x1b", "Live demos");
-    key(&mut tty, b"\x1b[B", "› newsroom");
+    tty.gallery_card(b"\x1b[B", "› newsroom");
     key(&mut tty, b"\r", prompt);
     assert_eq!(pending(), first);
     let page = key(&mut tty, b"?", "40 seats");
@@ -2541,7 +2544,7 @@ pub(super) fn gallery() {
     );
     key(&mut tty, b"r\r", "rejected, resume");
     until(|| cli(&news, &["status"])["data"]["live"] == false);
-    key(&mut tty, b"q", "Live demos");
+    tty.gallery_card(b"q", "Live demos");
     key(&mut tty, b"\r", "r Resume");
     assert_eq!(cli(&news, &["inbox"])["data"], serde_json::json!([]));
     assert_eq!(
@@ -2570,7 +2573,7 @@ pub(super) fn gallery() {
     assert_eq!(fs::read(path).unwrap(), subject.as_bytes());
     key(&mut tty, b"f", "40 seats");
     key(&mut tty, b"q", "f View files");
-    key(&mut tty, b"q", "Live demos");
+    tty.gallery_card(b"q", "Live demos");
 
     // A failed repeat must not reopen the previous success.
     let db =
@@ -2726,10 +2729,7 @@ fn gallery_recovery() {
         tty.input
             .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
             .unwrap();
-        tty.expect_matching(&format!("› recovery .. {tail}"), |seen| {
-            seen.split_once("› recovery")
-                .is_some_and(|(_, rest)| rest.contains(tail))
-        })
+        tty.expect_through("› recovery", tail)
     };
 
     // Scenario 1: confirmed HTTP 503 -> resume opens question -> switch screens
@@ -2781,7 +2781,7 @@ fn gallery_recovery() {
     // Opening the failed graph via w shows the confirmed HTTP 503 cause without retrying.
     let graph = key(&mut tty, b"w", "Quit");
     assert!(graph.contains("HTTP 503"), "{graph}");
-    key(&mut tty, b"q", "Live demos");
+    tty.gallery_card(b"q", "Live demos");
     assert_eq!(
         cli(&root, &["inspect", "J1/publish", "--run", &id1])["data"]["nodes"]["J1/publish"]["attemptIds"],
         serde_json::json!(["J1:J1/publish:1"])
@@ -2817,7 +2817,7 @@ fn gallery_recovery() {
         cli(&root, &["inspect", "J1/publish", "--run", &id1])["data"]["nodes"]["J1/publish"]["attemptIds"],
         serde_json::json!(["J1:J1/publish:1"])
     );
-    key(&mut tty, b"q", "Live demos");
+    tty.gallery_card(b"q", "Live demos");
 
     // Reconsider via standard resume, approve and inspect release.md + receipt.json.
     key(&mut tty, b"\r", "r Resume");
@@ -3267,7 +3267,7 @@ fn gallery_git() {
     key(&mut tty, b"i", "/artifacts/");
     key(&mut tty, b"\x1b", "f View files");
     key(&mut tty, b"w", "Quit");
-    key(&mut tty, b"q", "Live demos");
+    tty.gallery_card(b"q", "Live demos");
 
     // Repeat to create a second run, then inspect clean --dry-run and preserve
     // both SHAs before targeted cleanup.
@@ -3361,11 +3361,7 @@ exec /usr/bin/git "$@"
 
     let mut tty = Terminal::open(&no_attr, &["demo"]);
     tty.expect("Live demos");
-    key(
-        &mut tty,
-        b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B",
-        "› git",
-    );
+    tty.gallery_card(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B", "› git");
     key(&mut tty, b"\r", "010-r4t3s");
     let mut degraded = git_result(&mut tty);
     let no_attr_repo = project(&no_attr.home.path().join(".local/share/autopilot/demos"));
@@ -3457,10 +3453,7 @@ fn gallery_agents() {
     };
     let select = |tty: &mut Terminal, tail: &str| {
         tty.input.write_all(b"\x1b[B").unwrap();
-        tty.expect_matching(&format!("› agents .. {tail}"), |seen| {
-            seen.split_once("› agents")
-                .is_some_and(|(_, rest)| rest.contains(tail))
-        })
+        tty.expect_through("› agents", tail)
     };
 
     let mut tty = Terminal::open(&dir, &["demo"]);
@@ -3756,10 +3749,7 @@ fn gallery_team() {
     };
     let select = |tty: &mut Terminal, tail: &str| {
         tty.input.write_all(b"\x1b[B\x1b[B\x1b[B").unwrap();
-        tty.expect_matching(&format!("› team .. {tail}"), |seen| {
-            seen.split_once("› team")
-                .is_some_and(|(_, rest)| rest.contains(tail))
-        })
+        tty.expect_through("› team", tail)
     };
 
     // Open gallery, inspect team card, separate step guide (g), and checked plan (p).
@@ -4167,10 +4157,7 @@ fn gallery_conflict() {
         tty.input
             .write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")
             .unwrap();
-        tty.expect_matching(&format!("› conflict .. {tail}"), |seen| {
-            seen.split_once("› conflict")
-                .is_some_and(|(_, rest)| rest.contains(tail))
-        })
+        tty.expect_through("› conflict", tail)
     };
 
     // 1. Card, copy warning, checked plan, live run and finished result in EN.
