@@ -2716,6 +2716,10 @@ if ($q->{nodeId} eq "busy") {
         api_error_status=>429,result=>"never-record-901487"});
     exit 1;
 }
+if ($node eq "first") {
+    print encode_json({type=>"system",subtype=>"api_retry",session_id=>"shared",
+        attempt=>1,max_retries=>3,retry_delay_ms=>1000,error_status=>undef}),"\n";
+}
 my $keys=$q->{nodeId} eq "bad"?'"accepted":false,"accepted":true':'"accepted":true';
 print '{"type":"result","session_id":"shared","structured_output":{"status":"completed","message":"ok","outputs":{'.$keys.'}}}';
 "#));
@@ -2916,6 +2920,10 @@ uses="other@1"
 "#,
     );
     let run = dir.cli(&["run", "--workflow", "session"], 1);
+    assert_eq!(
+        run["data"]["state"]["nodes"]["first"]["status"],
+        "succeeded"
+    );
     assert_eq!(run["data"]["state"]["nodes"]["second"]["status"], "failed");
     assert_eq!(
         run["data"]["state"]["nodes"]["third"]["status"],
@@ -3055,8 +3063,8 @@ retry={limit=1,on=['invalidResponse'],delay='1s'}
     }
     dir.cli(&["cancel", "--run", bad["runId"].as_str().unwrap()], 0);
 
-    // Only real provider streams show a session-loss packet contradicting a
-    // tool call or a result. Starting a fresh session would repeat the effect.
+    // Only real provider streams show a session-loss packet contradicting
+    // activity in the turn. Starting a fresh session would repeat the effect.
     for provider in ["codex", "claude"] {
         dir.write(&format!("no-tools/{provider}"), concat!(include_str!("common/provider.pl"), r#"
 my $q=decode_json(do {local $/; <STDIN>})->{request};
@@ -3075,7 +3083,11 @@ if (exists $q->{answer}) {
     print $file "effect\n";
     close $file or die;
     my $lost={code=>"session_not_found"};
-    if ($codex) {
+    if ($id eq "reconnecting") {
+        print encode_json($_),"\n" for {type=>"thread.started",thread_id=>$id},
+            {type=>"error",message=>"Reconnecting... 1/2"},
+            {type=>"error",error=>{code=>"thread_not_found"}};
+    } elsif ($codex) {
         print encode_json({type=>"item.completed",item=>{type=>"command_execution",exit_code=>0}}),"\n";
         print encode_json({type=>"turn.failed",error=>$lost});
     } elsif ($id eq "tool") {
@@ -3127,6 +3139,9 @@ if ($codex) {
 id="exec"
 uses="cmd@1"
 [[nodes]]
+id="reconnecting"
+uses="cmd@1"
+[[nodes]]
 id="tool"
 uses="provider@1"
 [[nodes]]
@@ -3163,7 +3178,7 @@ uses="provider@1"
         dir.cli(&["answer", key, "--text", "go", "--run", id], 0);
     }
     let bad = dir.cli(&["resume", "--run", id], 1);
-    for node in ["exec", "tool", "reply"] {
+    for node in ["exec", "reconnecting", "tool", "reply"] {
         assert_eq!(
             fs::read_to_string(dir.root.path().join(node)).unwrap(),
             "effect\n",
@@ -3173,6 +3188,124 @@ uses="provider@1"
             bad["data"]["state"]["nodes"][node]["reason"], "inconsistent provider session loss",
             "{node}"
         );
+    }
+
+    codex_reconnect(dir);
+}
+
+// Only the real adapter sees reconnects, the final message and the
+// program exit together. Both recoveries must unblock the next step.
+fn codex_reconnect(dir: &Sandbox) {
+    install_provider(
+        dir,
+        "codex",
+        concat!(
+            include_str!("common/provider.pl"),
+            r#"
+my $q=decode_json(do {local $/; <STDIN>})->{request};
+my $node=$q->{nodeId};
+open my $calls, ">>", "$node.calls" or die;
+print $calls encode_json($q),"\n";
+close $calls or die;
+
+sub emit { print encode_json($_),"\n" for @_ }
+my $reply=$node eq "reported" ? {status=>"failed",message=>"task failed"} :
+    {status=>"completed",message=>"ok",outputs=>{}};
+my $msg={type=>"item.completed",item=>{type=>"agent_message",text=>encode_json({response=>$reply})}};
+emit({type=>"thread.started",thread_id=>$node},{type=>"turn.started"});
+emit($msg) if $node eq "stale";
+if ($node eq "recover") {
+    emit({type=>"error",message=>"Reconnecting... waiting for network (connection failed)"});
+} else {
+    emit({type=>"error",message=>"Reconnecting... $_/5 (request timed out)"}) for 2..5;
+    $msg->{item}{phase}=$node eq "commentary" ? "commentary" : "final_answer";
+}
+if ($node eq "fallback") {
+    emit({type=>"item.completed",item=>{id=>"item_303",type=>"error",severity=>"warning",
+        message=>"Falling back from WebSockets to HTTPS transport. private details"}});
+}
+if ($node eq "exhausted") {
+    emit({type=>"turn.failed",error=>{message=>"request timed out"}});
+    exit 1;
+}
+emit({type=>"error",message=>"connection failed"}) if $node eq "fatal";
+emit({type=>"error",message=>"Reconnecting... 6/5"}) if $node eq "counter";
+emit({type=>"error",message=>"Reconnecting... 1/2",error=>{code=>"permission_denied"}}) if $node eq "structured";
+emit({type=>"turn.failed"}) if $node eq "failed";
+emit($msg) unless $node eq "stale";
+emit({type=>"turn.completed"}) unless $node eq "incomplete";
+emit({type=>"error",message=>"Reconnecting... 1/2"}) if $node eq "lateError";
+exit 23 if $node eq "exit";
+"#
+        ),
+    );
+    dir.write(
+        "workflows/connection.toml",
+        r#"version=1
+[[nodes]]
+id="recover"
+uses="cmd@1"
+[[nodes]]
+id="fallback"
+uses="cmd@1"
+[[nodes]]
+id="next"
+uses="other@1"
+after=["recover","fallback"]
+"#,
+    );
+    let recovered = dir.cli(&["run", "--workflow", "connection"], 0);
+    let state = &recovered["data"]["state"];
+    for node in ["recover", "fallback"] {
+        assert_eq!(provider_calls(dir, node).len(), 1, "{node}");
+    }
+    assert_eq!(state["nodes"]["next"]["status"], "succeeded");
+    let id = recovered["runId"].as_str().unwrap();
+    let info = dir.cli(&["inspect", "--run", id, "--attempt", "1:fallback:1"], 0);
+    assert_eq!(info["data"]["session"], "fallback");
+    let logs = dir.cli(&["logs", "fallback", "--run", id], 0);
+    let diagnostics = |text: &str| {
+        logs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "stdout" && row["line"] == text)
+    };
+    for n in 2..=5 {
+        assert!(diagnostics(&format!("Reconnecting... {n}/5")));
+    }
+    assert!(diagnostics(
+        "Falling back from WebSockets to HTTPS transport."
+    ));
+    assert!(!logs.to_string().contains("private details"));
+
+    let failures = [
+        ("exhausted", "turn.failed"),
+        ("stale", "missing final Codex message"),
+        ("commentary", "missing final Codex message"),
+        ("incomplete", "missing Codex turn.completed"),
+        ("exit", "code 23"),
+        ("failed", "turn.failed"),
+        ("reported", "task failed"),
+        ("counter", "Codex failed: error"),
+        ("fatal", "Codex failed: error"),
+        ("structured", "Codex failed: error"),
+        ("lateError", "Codex failed: error"),
+    ];
+    let mut graph = String::from("version=1\n");
+    for (node, _) in failures {
+        graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='cmd@1'\nretry={{limit=1,delay='1s',on=['invalidResponse']}}\n"));
+    }
+    dir.write("workflows/interrupted.toml", &graph);
+    let interrupted = dir.cli(&["run", "--workflow", "interrupted"], 1);
+    let state = &interrupted["data"]["state"];
+    for (node, cause) in failures {
+        let reason = &state["nodes"][node]["reason"];
+        assert!(
+            reason.as_str().is_some_and(|s| s.contains(cause)),
+            "{node}: {reason}"
+        );
+        assert_eq!(provider_calls(dir, node).len(), 1, "{node}");
     }
 }
 

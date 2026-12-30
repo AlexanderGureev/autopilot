@@ -6,6 +6,31 @@ use crate::app::protocol;
 
 pub(crate) struct Codex;
 
+const HTTPS_FALLBACK: &str = "Falling back from WebSockets to HTTPS transport.";
+
+// exec --json omits willRetry. Only the two-field {type, message} progress
+// packet is ambiguous. Keep free-form network details in raw stdout.
+fn reconnect(event: &Value) -> Option<&str> {
+    if event.as_object()?.len() != 2 {
+        return None;
+    }
+    let text = event["message"].as_str()?;
+    let label = match text.split_once(" (") {
+        Some((label, detail)) if detail.ends_with(')') => label,
+        Some(_) => return None,
+        None => text,
+    };
+    let progress = label.strip_prefix("Reconnecting... ")?;
+    if progress != "waiting for network" {
+        let (attempt, limit) = progress.split_once('/')?;
+        let attempt = attempt.parse::<u32>().ok()?;
+        if attempt == 0 || attempt > limit.parse::<u32>().ok()? {
+            return None;
+        }
+    }
+    Some(label)
+}
+
 impl Adapter for Codex {
     fn program(&self) -> &'static str {
         "codex"
@@ -110,8 +135,14 @@ impl Adapter for Codex {
         expected: Option<&str>,
         exit_code: i32,
     ) -> Result<Reply, String> {
+        enum Answer {
+            Missing,
+            Interrupted,
+            Text(String),
+        }
+
         let mut id = None;
-        let mut message = Value::Null;
+        let mut answer = Answer::Missing;
         let mut complete = false;
         let mut lost = false;
         let mut active = false;
@@ -147,7 +178,14 @@ impl Adapter for Codex {
                     id = Some(event["thread_id"].take());
                 }
                 Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                    message = event["item"]["text"].take();
+                    let item = &mut event["item"];
+                    if (item["phase"].is_null() || item["phase"] == "final_answer")
+                        && let Value::String(text) = item["text"].take()
+                    {
+                        answer = Answer::Text(text);
+                    } else if matches!(answer, Answer::Text(_)) {
+                        answer = Answer::Missing;
+                    }
                 }
                 Some("turn.completed") => complete = true,
                 Some("turn.failed" | "error")
@@ -164,6 +202,12 @@ impl Adapter for Codex {
                         return Err("different provider session".into());
                     }
                     lost = true;
+                }
+                Some("error") if !complete && id.is_some() && reconnect(&event).is_some() => {
+                    // An earlier answer cannot confirm recovery. Until a new
+                    // one arrives, neither restore the session nor retry it.
+                    active = true;
+                    answer = Answer::Interrupted;
                 }
                 Some("error") => return Err("Codex failed: error".into()),
                 Some("turn.failed") => {
@@ -192,10 +236,11 @@ impl Adapter for Codex {
             return Err("missing Codex turn.completed".into());
         }
 
-        let result = message
-            .as_str()
-            .ok_or_else(|| "missing final Codex message".to_string())
-            .and_then(protocol::object);
+        let result = match answer {
+            Answer::Interrupted => return Err("missing final Codex message after reconnect".into()),
+            Answer::Missing => Err("missing final Codex message".into()),
+            Answer::Text(text) => protocol::object(&text),
+        };
         reply(&id.unwrap_or_default(), expected, result, eligible)
     }
 
@@ -207,6 +252,19 @@ impl Adapter for Codex {
         match (kind, item["type"].as_str()) {
             (Some("thread.started"), _) => {
                 *session = event["thread_id"].as_str().map(str::to_owned);
+            }
+            (Some("error"), _) => {
+                if let Some(label) = reconnect(event) {
+                    entries.push(Activity::Stdout(label.into()));
+                }
+            }
+            (Some("item.completed"), Some("error"))
+                if item["severity"] == "warning"
+                    && item["message"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with(HTTPS_FALLBACK)) =>
+            {
+                entries.push(Activity::Stdout(HTTPS_FALLBACK.into()));
             }
             (Some("item.completed"), Some("agent_message")) => {
                 if let Some(text) = item["text"].as_str() {
