@@ -12,6 +12,8 @@ use rustix::termios::{LocalModes, tcgetattr};
 
 use super::{Sandbox, russian, until};
 
+const FRAME_END: &str = "\x1b[?25l\x1b[H";
+
 pub(super) struct Terminal {
     child: Child,
     input: File,
@@ -72,10 +74,22 @@ impl Terminal {
         }
     }
 
+    #[track_caller]
     fn expect(&mut self, text: &str) -> String {
         self.expect_matching(text, |seen| seen.contains(text))
     }
 
+    // Watch ignores confirmations while the PTY is still accepting the frame.
+    // The cursor reset must follow the prompt, even across separate reads.
+    #[track_caller]
+    fn expect_frame(&mut self, text: &str) -> String {
+        self.expect_matching(text, |seen| {
+            seen.split_once(text)
+                .is_some_and(|(_, rest)| rest.contains(FRAME_END))
+        })
+    }
+
+    #[track_caller]
     fn expect_matching(&mut self, label: &str, matched: impl Fn(&str) -> bool) -> String {
         let mut bytes = Vec::new();
         let start = Instant::now();
@@ -337,7 +351,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("Retry");
     watch.input.write_all(b"kR").unwrap();
-    let prompt = watch.expect("New session");
+    let prompt = watch.expect_frame("New session");
     assert!(
         prompt.contains("1:-left:1")
             && prompt.contains("▶ 1  Continue session")
@@ -352,7 +366,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
     watch.input.write_all(b"R").unwrap();
     watch.expect("Continue session");
     watch.input.write_all(b"2").unwrap();
-    watch.expect("▶ 2  New session");
+    watch.expect_frame("▶ 2  New session");
     dir.cli(&["stop", "--run", id], 0);
     watch.input.write_all(b"\r").unwrap();
     watch.expect("open the proposal again with R");
@@ -378,7 +392,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
     watch.input.write_all(b"R").unwrap();
     watch.expect("Resume the run and retry the step");
     watch.input.write_all(b"2").unwrap();
-    watch.expect("▶ 2  New session");
+    watch.expect_frame("▶ 2  New session");
     watch.input.write_all(b"\r").unwrap();
     // The footer tells that q and Ctrl+C now address the driver.
     watch.expect("Detach");
@@ -457,7 +471,7 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
         let mut screen = Terminal::open(dir, &["watch", "--run", run]);
         screen.expect("Retry");
         screen.input.write_all(b"R").unwrap();
-        screen.expect("Agent retry");
+        screen.expect_frame("Agent retry");
         screen.input.write_all(b"\r").unwrap();
         if !screen.expect("Detach").contains("Done") {
             screen.expect("Done");
@@ -1427,7 +1441,7 @@ after=["job"]
         assert_eq!(state["data"]["mode"], "normal");
         assert_eq!(state["data"]["counts"]["active"], 1);
         screen.input.write_all(b"s").unwrap();
-        screen.expect("Back without changes");
+        screen.expect_frame("Back without changes");
         screen.input.write_all(b"\r\r").unwrap();
         if observer {
             screen.expect("Stopped");
@@ -1468,7 +1482,7 @@ after=["job"]
         again.expect("Review retry and resume");
         assert_eq!(dir.cli(&["inbox", "--run", &id], 0), inbox);
         again.input.write_all(b"R").unwrap();
-        again.expect("Allow one retry and resume the run");
+        again.expect_frame("Allow one retry and resume the run");
         again.input.write_all(b"\r").unwrap();
         if observer {
             let failure = again.expect(&format!("Check the run with ap watch --run {id}"));
@@ -1597,12 +1611,12 @@ fn competing_decisions(dir: &Sandbox) {
             outside.input.write_all(b"q").unwrap();
             outside.finish(0);
             second.input.write_all(b"?").unwrap();
-            second.expect("Allow one retry and resume the run");
+            second.expect_frame("Allow one retry and resume the run");
         }
         let pid = super::Pid::from_raw(first.child.id() as i32);
         super::freeze(dir, pid);
         second.input.write_all(b"r").unwrap();
-        second.expect("Reject version");
+        second.expect_frame("Reject version");
         second.input.write_all(b"\r").unwrap();
         second.expect("is recorded");
         second.input.write_all(b"q").unwrap();
@@ -1618,7 +1632,7 @@ fn competing_decisions(dir: &Sandbox) {
         });
         if pair {
             first.input.write_all(b"\ra").unwrap();
-            first.expect("Allow one retry and resume the run?");
+            first.expect_frame("Allow one retry and resume the run?");
         }
         assert_eq!(
             dir.cli(&["status", "--run", id], 0)["data"]["cursor"],
@@ -1758,11 +1772,7 @@ if(!exists $req->{answer}){
     let updates = format!("{late}{graph}");
     let after = updates.split_once("stdout  start-old").unwrap().1;
     assert!(
-        after
-            .split_once("Open")
-            .unwrap()
-            .0
-            .contains("\x1b[?25l\x1b[H"),
+        after.split_once("Open").unwrap().0.contains(FRAME_END),
         "cursor left in session text"
     );
 
@@ -2922,7 +2932,8 @@ fn gallery_recovery() {
     assert_eq!(still_running["mode"], "normal");
     assert_eq!(still_running["live"], true);
 
-    key(&mut tty, b"s", "Keep running in the background");
+    tty.input.write_all(b"s").unwrap();
+    tty.expect_frame("Keep running in the background");
     tty.input.write_all(b"\r").unwrap();
     until(|| kill(Pid::from_raw(-pgid), None) == Err(Errno::ESRCH));
     until(|| cli(&root, &["status", "--run", &id2])["data"]["live"] == false);
@@ -2998,15 +3009,8 @@ fn gallery_recovery() {
         cli(&root, &["inspect", "J1/publish", "--run", &id2])["data"]["nodes"]["J1/publish"]["attemptIds"],
         serde_json::json!(["J1:J1/publish:1"])
     );
-    let confirm = key(&mut tty, b"?", "Leave without answering");
-    if !confirm
-        .split_once("Leave without answering")
-        .unwrap()
-        .1
-        .contains("\x1b[?25l\x1b[H")
-    {
-        tty.expect("\x1b[?25l\x1b[H");
-    }
+    tty.input.write_all(b"?").unwrap();
+    tty.expect_frame("Leave without answering");
     key(&mut tty, b"\r", "Repeat demo");
 
     let final_status = cli(&root, &["status", "--run", &id2])["data"].clone();
@@ -4417,7 +4421,7 @@ pub(super) fn switch(dir: &Sandbox, run: &str) {
         .input
         .write_all(&[&preview[..], b"y"].concat())
         .unwrap();
-    screen.expect("old (agy)");
+    screen.expect_frame("old (agy)");
     dir.cli(
         &[
             "switch", "--step", "J1/write", "--effort", "low", "--run", run,
@@ -4434,7 +4438,7 @@ pub(super) fn switch(dir: &Sandbox, run: &str) {
     screen.input.write_all(b"\x1b").unwrap();
     screen.expect("new (claude)");
     screen.input.write_all(preview).unwrap();
-    screen.expect("old (agy)");
+    screen.expect_frame("old (agy)");
     screen.input.write_all(b"y").unwrap();
     screen.expect("Agent switch recorded");
     assert_eq!(next()["name"], "old");
