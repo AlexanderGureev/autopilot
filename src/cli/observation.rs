@@ -323,7 +323,7 @@ fn observation(locale: &Locale, text: &mut String, a: &Observation, now: Option<
             text,
             "\n    {}  {}  {}",
             last.kind,
-            last.time.as_ref().map(&age).unwrap_or_default(),
+            last.time.as_ref().map(age).unwrap_or_default(),
             locale.text(&last.line)
         )
         .unwrap(),
