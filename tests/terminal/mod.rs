@@ -217,18 +217,24 @@ pub(super) fn retry(dir: &Sandbox) {
         concat!(
             include_str!("../common/provider.pl"),
             r#"
-my $r=decode_json(do {local $/; <STDIN>})->{request};
+my $task=decode_json(do {local $/; <STDIN>});
+my $r=$task->{request};
 my $node=$r->{nodeId};
 open my $file,">>","$node.calls" or die;
-print $file encode_json($r),"\n";
+print $file encode_json({task=>$task,argv=>\@ARGV}),"\n";
 close $file;
 if ($node eq "delay" && $r->{attemptId} =~ /:1$/) {
     print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$node"},{type=>"turn.completed"});
     exit;
 }
-if ($r->{attemptId} =~ /:1$/) { print encode_json({type=>"turn.failed"}),"\n"; exit }
+if ($r->{attemptId} =~ /:1$/) {
+    print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$node"},
+        {type=>"turn.started"},{type=>"turn.failed",error=>{message=>"private-network"}});
+    exit 1;
+}
+my $id = (grep { $_ eq "resume" } @ARGV) ? "session-$node" : "fresh-$node";
 my $result={status=>"completed",message=>"done",outputs=>{}};
-print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$node"},
+print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>$id},
 {type=>"item.completed",item=>{type=>"agent_message",text=>encode_json($result)}},{type=>"turn.completed"});
 "#
         ),
@@ -282,6 +288,39 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     );
     let proposal = follow(&inspect["data"]["nextRead"], 3);
     super::retry_schema(dir, &proposal);
+    assert_eq!(proposal, follow(&inspect["data"]["nextRead"], 3));
+    let choices = &proposal["data"]["sessionChoices"];
+    assert_eq!(choices.as_array().unwrap().len(), 2);
+    assert_eq!(choices[0]["mode"], "continue");
+    assert_eq!(choices[1]["mode"], "new");
+    assert_ne!(choices[0]["confirmation"], choices[1]["confirmation"]);
+    assert_eq!(choices[0]["confirmation"], proposal["data"]["confirmation"]);
+    assert!(
+        !proposal.to_string().contains("session--left")
+            && !proposal.to_string().contains("private-network")
+    );
+    let commands = dir.start(&["retry", "--run", id, "--", "-left"]).wait(3);
+    for choice in choices.as_array().unwrap() {
+        let token = choice["confirmation"].as_str().unwrap();
+        assert!(
+            commands.contains(&format!("ap retry --run {id} --confirm {token} -- -left")),
+            "{commands}"
+        );
+    }
+    assert_eq!(
+        dir.cli(
+            &[
+                "retry",
+                "right",
+                "--run",
+                id,
+                "--confirm",
+                choices[1]["confirmation"].as_str().unwrap()
+            ],
+            2
+        )["error"]["code"],
+        "version_conflict"
+    );
     follow(&proposal["data"]["nextRead"], 0);
     let text = dir.start(&["inspect", "--run", id, "--", "-left"]).wait(0);
     assert!(
@@ -298,11 +337,26 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     let mut watch = Terminal::open(dir, &["watch", "--run", id]);
     watch.expect("Retry");
     watch.input.write_all(b"kR").unwrap();
-    watch.expect("1:-left:1");
+    let prompt = watch.expect("New session");
+    assert!(
+        prompt.contains("1:-left:1")
+            && prompt.contains("▶ 1  Continue session")
+            && !prompt.contains("private-network"),
+        "{prompt}"
+    );
+    watch.input.write_all(b"2").unwrap();
+    watch.expect("▶ 2  New session");
     watch.input.write_all(b"\x1b").unwrap();
     watch.expect("Retry");
     assert_eq!(start["cursor"], status()["cursor"]);
+    watch.input.write_all(b"R").unwrap();
+    watch.expect("Continue session");
+    watch.input.write_all(b"2").unwrap();
+    watch.expect("▶ 2  New session");
     dir.cli(&["stop", "--run", id], 0);
+    watch.input.write_all(b"\r").unwrap();
+    watch.expect("open the proposal again with R");
+    assert_eq!(super::provider_calls(dir, "-left").len(), 1);
     let token = proposal["data"]["confirmation"].as_str().unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(
@@ -323,6 +377,8 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     );
     watch.input.write_all(b"R").unwrap();
     watch.expect("Resume the run and retry the step");
+    watch.input.write_all(b"2").unwrap();
+    watch.expect("▶ 2  New session");
     watch.input.write_all(b"\r").unwrap();
     // The footer tells that q and Ctrl+C now address the driver.
     watch.expect("Detach");
@@ -338,9 +394,12 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     watch.input.write_all(b"]").unwrap();
     watch.expect("attempt 2 of 2");
     let p = dir.cli(&["retry", "right", "--run", id], 3);
-    let token = p["data"]["confirmation"].as_str().unwrap();
-    let args = ["retry", "right", "--run", id, "--confirm", token, "--json"];
-    let peers = [dir.start(&args), dir.start(&args)];
+    let peers = [0, 1].map(|i| {
+        let token = p["data"]["sessionChoices"][i]["confirmation"]
+            .as_str()
+            .unwrap();
+        dir.start(&["retry", "right", "--run", id, "--confirm", token, "--json"])
+    });
     let mut codes = peers.map(|mut p| p.wait_for_exit().code().unwrap());
     codes.sort();
     assert_eq!(codes, [0, 2]);
@@ -348,15 +407,43 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
     assert_eq!(super::provider_calls(dir, "-left").len(), 2);
     assert_eq!(super::provider_calls(dir, "right").len(), 2);
     let events = dir.start(&["events", "--run", id, "--json"]).wait(0);
+    assert!(!events.contains(token) && !events.contains("confirmation"));
+    let schema = dir.cli(&["get", "events"], 0);
     let retries: Vec<_> = events
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap()["data"]["event"].take())
+        .map(|line| {
+            let mut row = serde_json::from_str::<Value>(line).unwrap();
+            if row["data"]["event"]["type"] == "retry" {
+                super::validate(&schema["data"]["resultSchema"], &row);
+            }
+            row["data"]["event"].take()
+        })
         .filter(|e| e["type"] == "retry")
         .collect();
     assert_eq!(retries.len(), 2);
     assert_eq!(retries[0]["resume"], true);
+    assert_eq!(retries[0]["sessionMode"], "new");
     assert_eq!(retries[1]["resume"], false);
+    let called = super::provider_calls(dir, "right");
+    let continued = called[1]["argv"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("resume"));
+    assert_eq!(
+        retries[1]["sessionMode"],
+        if continued { "continue" } else { "new" }
+    );
     let detail = dir.cli(&["inspect", "--run", id, "--attempt", "1:-left:2"], 0);
+    assert_eq!(detail["data"]["session"], "fresh--left");
+    assert_eq!(detail["data"]["requestedSession"], Value::Null);
+    let calls = super::provider_calls(dir, "-left");
+    assert!(
+        calls[1]["task"]["protocol"]
+            .as_str()
+            .unwrap()
+            .contains("retry")
+    );
+    assert!(!calls[1]["task"].to_string().contains("private-network"));
     assert_eq!(
         detail["data"]["retry"],
         json!({"kind":"manual","attemptId":"1:-left:1"})
@@ -376,6 +463,15 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
             screen.expect("Done");
         }
         if detach {
+            let status = dir.cli(&["status", "--run", run], 0);
+            let remaining = status["data"]["attention"][0]["nodeId"].as_str().unwrap();
+            let key = if remaining == "right" { b"jR" } else { b"kR" };
+            screen.input.write_all(key).unwrap();
+            screen.expect("Continue session");
+            screen.input.write_all(b"2").unwrap();
+            screen.expect("▶ 2  New session");
+            screen.input.write_all(b"\x1b").unwrap();
+            screen.expect("Detach");
             screen.input.write_all(b"q").unwrap();
             screen.expect(&format!("ap watch --run {run}"));
         } else {
@@ -387,6 +483,21 @@ print encode_json($_),"\n" for ({type=>"thread.started",thread_id=>"session-$nod
         assert_eq!(status()["mode"], if detach { "normal" } else { "stopped" });
         dir.cli(&["cancel", "--run", run], 0);
     }
+
+    dir.write(
+        "workflows/solo.toml",
+        "version=1\n[[nodes]]\nid='solo'\nuses='agent@1'",
+    );
+    let failed = dir.cli(&["run", "--workflow", "solo"], 1);
+    let run = failed["runId"].as_str().unwrap();
+    let mut terminal = Terminal::open(dir, &["retry", "solo", "--run", run]);
+    terminal.expect("▶ 1  Continue session");
+    terminal.input.write_all(b"2").unwrap();
+    terminal.expect("▶ 2  New session");
+    terminal.input.write_all(b"\r").unwrap();
+    terminal.finish(0);
+    let info = dir.cli(&["inspect", "--run", run, "--attempt", "1:solo:2"], 0);
+    assert_eq!(info["data"]["session"], "fresh-solo");
 }
 
 pub(super) fn outside(dir: &Sandbox, id: &str) {

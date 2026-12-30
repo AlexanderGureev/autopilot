@@ -937,6 +937,9 @@ fn finished(a: &Action, outcome: Outcome) -> Event {
         }
     }
     if matches!(outcome, Outcome::Failed { .. }) {
+        if a.assignment.provider().is_some() {
+            diagnostics.program_start = Some(crate::app::ProgramStart::Confirmed);
+        }
         diagnostics.exit_code = Some(1);
         diagnostics.stdout = "stdout diagnostic".into();
         diagnostics.stderr = "stderr diagnostic".into();
@@ -1202,7 +1205,7 @@ pub(super) fn reviews(seed: u64) -> Result<Session, Message> {
         )?;
     } else {
         let proposal = retry.retry_proposal("run", chosen)?;
-        send(&mut retry, proposal.event())?;
+        send(&mut retry, proposal.event(0))?;
         send(&mut retry, Event::Wake)?;
     }
     let second = retry.state.latest(chosen).unwrap();
@@ -5587,7 +5590,7 @@ fn switch_series(seed: u64) -> Result<(), Message> {
     };
     clients::switch(&mut s, None, rule)?;
     ensure(
-        send(&mut s, stale.event()).is_err(),
+        send(&mut s, stale.event(0)).is_err(),
         "old retry after switch",
     )?;
     select(&mut s, &c, add(&["012"]))?;

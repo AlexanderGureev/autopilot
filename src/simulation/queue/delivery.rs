@@ -779,7 +779,7 @@ reports = { from = "analyze.report" }
             "non-delivery agent failure did not preserve group worktree",
         )?;
         let proposal = s.retry_proposal("run", "J1/analyze/1")?;
-        send(&mut s, proposal.event())?;
+        send(&mut s, proposal.event(0))?;
         send(&mut s, Event::Wake)?;
         drive(&mut s, seed, |s, a, p| Some(step(s, a, p)))?;
         ensure(

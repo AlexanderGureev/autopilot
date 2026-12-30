@@ -427,14 +427,14 @@ pub(crate) enum Control {
         run: Option<String>,
     },
 
-    /// Show a proposal to retry one agent failure, or confirm it
+    /// Choose a session for one agent retry or confirm the selected option
     #[command(after_help = "ap retry J1/agy --run ID --json")]
     Retry {
         /// The full step path from status
         step: String,
         #[arg(long)]
         run: Option<String>,
-        /// The owner's explicit consent for the version shown
+        /// The owner's token for the selected session option and version
         #[arg(long, value_name = "TOKEN")]
         confirm: Option<String>,
     },

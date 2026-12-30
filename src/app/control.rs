@@ -177,7 +177,7 @@ impl Session {
 }
 
 mod switch;
-use super::{AgentAssignment, ModelSettings, RetryPolicy, Switch, SwitchScope};
+use super::{AgentAssignment, ModelSettings, RetryPolicy, SessionMode, Switch, SwitchScope};
 
 #[derive(Clone, Default)]
 pub(crate) struct SwitchRequest {
@@ -207,6 +207,8 @@ pub(crate) struct SwitchedStep {
     pub before: AgentAssignment,
     pub after: AgentAssignment,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuation_revoked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,6 +311,14 @@ enum Task {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionChoice {
+    pub mode: SessionMode,
+    #[schemars(length(min = 1))]
+    pub confirmation: String,
+}
+
+#[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RetryProposal {
     pub node_id: String,
@@ -326,21 +336,25 @@ pub(crate) struct RetryProposal {
     pub versions: Map<u64>,
     pub resolution: Message,
     pub next_read: Vec<String>,
+    #[schemars(length(min = 1, max = 2))]
+    pub session_choices: Vec<SessionChoice>,
+    #[schemars(length(min = 1))]
     pub confirmation: String,
 }
 
 impl RetryProposal {
-    pub fn confirm(&self) -> Change {
+    pub fn confirm(&self, selected: usize) -> Change {
         Change::Retry {
             step: self.node_id.clone(),
-            confirmation: Some(self.confirmation.clone()),
+            confirmation: Some(self.session_choices[selected].confirmation.clone()),
         }
     }
 
-    pub fn event(&self) -> Event {
+    pub fn event(&self, selected: usize) -> Event {
         Event::Retry {
             node_id: self.node_id.clone(),
             attempt_id: self.attempt_id.clone(),
+            session_mode: self.session_choices[selected].mode,
             cursor: self.cursor,
             resume: self.mode != Mode::Normal,
         }
@@ -349,26 +363,52 @@ impl RetryProposal {
 
 impl Session {
     pub fn retry_proposal(&self, run: &str, step: &str) -> Result<RetryProposal, Error> {
-        let a = self
+        let target = self
             .state
             .retryable(&self.plan, step)
             .map_err(Error::Request)?;
+        let a = target.action;
         let mode = self.state.mode();
         let cursor = self.history.len();
-        let token = serde_json::to_vec(&(
-            run,
-            super::steps::generation(&self.plan, step),
-            cursor,
-            mode,
-            a,
-        ))
-        .map_err(|e| Error::Runtime(e.to_string().into()))?;
+        let session_choices = target
+            .modes()
+            .map(|choice| {
+                let session = match choice {
+                    SessionMode::Continue => target.session,
+                    SessionMode::New => None,
+                };
+                let token = serde_json::to_vec(&(
+                    run,
+                    super::steps::generation(&self.plan, step),
+                    cursor,
+                    mode,
+                    a,
+                    &target.agent,
+                    choice,
+                    session,
+                ))
+                .map_err(|e| Error::Runtime(e.to_string().into()))?;
+                Ok(SessionChoice {
+                    mode: choice,
+                    confirmation: super::receipt::digest(&token),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let primary = &session_choices[0];
+        let session = match primary.mode {
+            SessionMode::Continue => msg!(
+                "The default is to continue the session if the provider still has it. A new session needs separate confirmation."
+            ),
+            SessionMode::New => {
+                msg!("Start a new session. There is no confirmed session for the next agent.")
+            }
+        };
         let (outcome, d) = self.state.receipt(&a.attempt_id).unwrap();
         let mut reason = vec![match outcome {
             super::Outcome::Unstarted { .. } => msg!("Refused before the start"),
             super::Outcome::Lost { .. } => msg!("The session is unavailable"),
             super::Outcome::Completed { .. } => msg!("The agent outputs failed the check"),
-            _ => msg!("Agent call error"),
+            _ => d.agent_failure(),
         }];
         if let Some(tool) = &d.missing_tool {
             reason.push(msg!("program {tool} not found", tool));
@@ -394,7 +434,7 @@ impl Session {
             mode,
             agent: agent.clone(),
             executor: executor.clone(),
-            next_agent: self.plan.agent(step).unwrap(),
+            next_agent: target.agent,
             next_retry: self.plan.nodes[step].next_retry.clone(),
             retry: self.plan.nodes[step].retry.clone(),
             reason: Message::joined(" · ", reason),
@@ -405,12 +445,14 @@ impl Session {
                 .collect(),
             resolution: Message::sentences([
                 operation,
+                session,
                 msg!(
                     "Costs and external effects may repeat. The task and working copy stay the same. Check the next agent before confirming."
                 ),
             ]),
             next_read: super::view::attempt_args(run, &a.attempt_id),
-            confirmation: super::receipt::digest(&token),
+            confirmation: primary.confirmation.clone(),
+            session_choices,
         })
     }
 }
@@ -977,11 +1019,13 @@ impl<H: Host> Operator<'_, H> {
                 let run =
                     run.ok_or_else(|| Error::Request(msg!("retry --confirm requires --run ID")))?;
                 let reader = self.control(Some(run))?;
-                reader
-                    .session
-                    .plan
-                    .check_retry_path(&step)
-                    .map_err(Error::Request)?;
+                // An old proposal may name a step removed by a revision.
+                // A job or a path that was never executable is a request error.
+                if let Err(reason) = reader.session.plan.check_retry_path(&step)
+                    && !reader.session.issues().any(|(_, _, a)| a.node_id == step)
+                {
+                    return Err(Error::Request(reason));
+                }
                 let conflict = || {
                     Error::Conflict(msg!(
                         "The version has changed. Check the step again with status and retry"
@@ -995,10 +1039,12 @@ impl<H: Host> Operator<'_, H> {
                             Error::Request(_) => conflict(),
                             other => other,
                         })?;
-                if proposal.confirmation != token {
-                    return Err(conflict());
-                }
-                return self.confirm_retry(reader, proposal.event(), observe);
+                let selected = proposal
+                    .session_choices
+                    .iter()
+                    .position(|c| c.confirmation == token)
+                    .ok_or_else(conflict)?;
+                return self.confirm_retry(reader, proposal.event(selected), observe);
             }
             Change::Stop => Event::Stop,
             Change::Cancel { .. } => Event::Cancel,

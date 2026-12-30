@@ -36,15 +36,10 @@ pub(super) struct Expansion {
     pub version: u64,
 }
 
-#[derive(Debug, PartialEq, Clone)]
-pub(super) struct SessionOwner {
-    pub provider: String,
-    pub id: String,
-}
-
 #[derive(Default, Debug, PartialEq, Clone)]
 pub(super) struct Context {
-    pub session: Option<SessionOwner>,
+    // Read the address from its receipt, including later reconciliation.
+    pub session_attempt: Option<String>,
     pub evidence: Vec<Evidence>,
     pub recover: bool,
 }
@@ -69,6 +64,13 @@ pub(super) struct Repair {
     pub personal: bool,
 }
 
+#[derive(Debug, PartialEq, Clone)]
+pub(super) struct PendingRetry {
+    pub mode: SessionMode,
+    // Restore the original failure if a switch withdraws the continuation.
+    pub reason: Message,
+}
+
 #[derive(Default, Debug, PartialEq, Clone)]
 pub(super) struct Revision {
     pub status: Status,
@@ -77,6 +79,7 @@ pub(super) struct Revision {
     pub gate: Gate,
     pub repair: Option<Repair>,
     pub automatic: Option<Automatic>,
+    pub manual: Option<PendingRetry>,
     pub batch: u64,
     pub message: String,
     // A checked copy is confirmed by a different action than its producer.
@@ -158,6 +161,33 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub fn session<'a>(&self, attempt: &'a Attempt) -> Result<Option<&'a str>, Message> {
+        let Some(provider) = attempt.started_agent() else {
+            return Ok(None);
+        };
+        let receipt = attempt.receipt.as_ref().unwrap();
+        let d = &receipt.diagnostics;
+        let Some(id) = d.session.as_deref() else {
+            return Ok(None);
+        };
+        if attempt.revoked() || receipt.conflicting || !d.pipe_errors.is_empty() {
+            return Ok(None);
+        }
+        match receipt.outcome {
+            Outcome::Completed { .. } | Outcome::Blocked { .. } => {}
+            Outcome::Failed { .. }
+                if d.program_start == Some(ProgramStart::Confirmed) && d.exit_code.is_some() => {}
+            _ => return Ok(None),
+        }
+        match &attempt.action.session {
+            Some(requested) if requested != id => Err("provider session mismatch".into()),
+            None if self.sessions[provider][id] != attempt.action.attempt_id => {
+                Err("provider reused a session from another assignment".into())
+            }
+            _ => Ok(Some(id)),
+        }
+    }
+
     pub fn record(
         &mut self,
         id: &str,
@@ -348,6 +378,17 @@ impl Attempt {
             }
             _ => None,
         }
+    }
+
+    pub fn closed_reservation(&self) -> bool {
+        self.site.is_none()
+            && self.withdrawal == Some(Withdrawal::Stop)
+            && self.receipt.as_ref().is_some_and(|r| {
+                matches!(r.outcome, Outcome::Unstarted { .. })
+                    && r.diagnostics.program_start == Some(ProgramStart::NotStarted)
+                    && !r.conflicting
+                    && !r.diagnostics.irreversible_effect
+            })
     }
 
     pub fn started_agent(&self) -> Option<&str> {

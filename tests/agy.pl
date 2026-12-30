@@ -31,6 +31,11 @@ emit($init) unless $node eq "noInit";
 emit($init) if $node eq "secondInit";
 step(0,conversation_id=>"foreign") if $node eq "wrongStep";
 exit if $node eq "cut";
+if ($node eq "refused" && !grep { $_ eq "--conversation" } @ARGV) {
+    step(0,step_type=>"tool",state=>"ERROR");
+    emit({event=>"result",result=>{conversation_id=>$id,status=>"ERROR",error=>"hidden-detail"}});
+    exit 19;
+}
 
 my $reply = {status=>"completed",message=>"ok",outputs=>{}};
 if (!$answer && $node =~ /^(ask|changed|lost|resume)$/) {

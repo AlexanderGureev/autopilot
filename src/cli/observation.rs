@@ -1069,19 +1069,52 @@ fn matter(locale: &Locale, subject: &str, revision: &str) -> [String; 2] {
     ]
 }
 
-pub(super) fn confirm_args(p: &app::control::RetryProposal, id: &str) -> Vec<String> {
+pub(super) fn confirm_args(
+    p: &app::control::RetryProposal,
+    id: &str,
+    selected: usize,
+) -> Vec<String> {
     let mut args = vec![
         "retry".into(),
         "--run".into(),
         id.into(),
         "--confirm".into(),
-        p.confirmation.clone(),
+        p.session_choices[selected].confirmation.clone(),
     ];
     if p.node_id.starts_with('-') {
         args.push("--".into());
     }
     args.push(p.node_id.clone());
     args
+}
+
+fn session_label(locale: &Locale, mode: app::SessionMode) -> String {
+    match mode {
+        app::SessionMode::Continue => tr!(locale, "Continue session"),
+        app::SessionMode::New => tr!(locale, "New session"),
+    }
+}
+
+pub(super) fn choices(locale: &Locale, p: &app::control::RetryProposal, selected: usize) -> String {
+    p.session_choices
+        .iter()
+        .enumerate()
+        .map(|(i, choice)| {
+            let marker = if i == selected { "▶" } else { " " };
+            format!("{marker} {}  {}", i + 1, session_label(locale, choice.mode))
+        })
+        .collect::<Vec<_>>()
+        .join("    ")
+}
+
+pub(super) fn retry_commands(locale: &Locale, p: &app::control::RetryProposal, id: &str) -> String {
+    let mut text = proposal(locale, p, id);
+    for (i, choice) in p.session_choices.iter().enumerate() {
+        let label = session_label(locale, choice.mode);
+        let command = hint(&confirm_args(p, id, i));
+        write!(text, "\n{label} → {command}").unwrap();
+    }
+    text
 }
 
 pub(super) fn proposal(locale: &Locale, p: &app::control::RetryProposal, id: &str) -> String {
@@ -1575,11 +1608,13 @@ pub(super) fn event(locale: &Locale, entry: &Entry) -> String {
             node_id,
             attempt_id,
             cursor,
+            session_mode,
             resume,
         }) => {
             write!(
                 text,
-                "retry  {node_id}  {attempt_id}  cursor={cursor}  resume={resume}"
+                "retry  {node_id}  {attempt_id}  cursor={cursor}  resume={resume}  sessionMode={}",
+                serde_json::json!(session_mode).as_str().unwrap()
             )
             .unwrap();
         }

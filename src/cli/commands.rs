@@ -138,13 +138,13 @@ pub(crate) fn execute(
         && super::terminal::interactive(machine)
     {
         let id = operator.run_id.clone().unwrap();
-        if !watch::confirm(locale, &observation::proposal(locale, proposal, &id))? {
+        let Some(selected) = watch::confirm_retry(locale, proposal, &id)? else {
             return Ok((4, Value::String(tr!(locale, "The retry was cancelled"))));
-        }
+        };
         reply = operator.execute(
             Request::Change {
                 run: Some(id),
-                change: proposal.confirm(),
+                change: proposal.confirm(selected),
             },
             &mut launch,
             || {},
@@ -159,12 +159,7 @@ pub(crate) fn execute(
             let data = if machine {
                 json!(p)
             } else {
-                let command = observation::hint(&observation::confirm_args(&p, id));
-                Value::String(format!(
-                    "{}\n{}",
-                    observation::proposal(locale, &p, id),
-                    tr!(locale, "If the owner decides so → {command}", command)
-                ))
+                Value::String(observation::retry_commands(locale, &p, id))
             };
             return Ok((3, data));
         }

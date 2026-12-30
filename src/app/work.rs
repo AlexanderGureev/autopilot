@@ -124,7 +124,7 @@ impl super::Session {
                             | Outcome::Failed { .. }
                     )
                     && result.diagnostics.program_start == Some(super::ProgramStart::Confirmed)
-                    && result.diagnostics.session.as_deref() == Some(session))
+                    && result.session == Some(session))
                 .then_some(previous)
             })
             .last()

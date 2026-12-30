@@ -607,6 +607,9 @@ pub(super) fn switched(locale: &Locale, decision: &crate::app::control::Switched
             )
             .unwrap();
         }
+        if change.continuation_revoked {
+            write!(text, "\n  {}", tr!(locale, "Switching providers withdraws consent to continue this session. Review the retry again.")).unwrap();
+        }
         if let Some(next) = &change.next_step {
             write!(text, "\n  {}", super::observation::hint(next)).unwrap();
         }

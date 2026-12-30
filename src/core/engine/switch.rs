@@ -252,18 +252,20 @@ impl State {
             .collect()
     }
 
-    pub(super) fn transcript(&self, id: &str, provider: &str) -> Vec<Evidence> {
+    pub(super) fn transcript(&self, id: &str, provider: &str, fresh: bool) -> Vec<Evidence> {
         let context = &self.nodes[id].context;
-        let handover = self
-            .history(id)
-            .iter()
-            .any(|a| a.started_agent().is_some_and(|p| p != provider));
+        let handover = fresh
+            || self.history(id).iter().any(|a| {
+                a.started_agent().is_some_and(|p| {
+                    p != provider || a.action.session_mode == Some(SessionMode::New)
+                })
+            });
         if !handover && !context.recover {
             return Vec::new();
         }
 
         // Use the dialogue after withdrawals, never reconstruct answers from
-        // issued actions. Keep the old recovery protocol for a single provider.
+        // issued actions. A later loss must respect earlier handovers too.
         context
             .evidence
             .iter()
@@ -289,7 +291,9 @@ impl State {
                         outcome.clone()
                     }
                     Outcome::Failed { .. }
-                        if receipt.diagnostics.agent_fact == Some(AgentFact::ReportedFailure) =>
+                        if !receipt.conflicting
+                            && receipt.diagnostics.agent_fact
+                                == Some(AgentFact::ReportedFailure) =>
                     {
                         outcome.clone()
                     }
@@ -316,6 +320,24 @@ impl State {
             .collect()
     }
 
+    pub fn revokes_continuation(&self, id: &str, next: &AgentAssignment) -> bool {
+        self.nodes[id]
+            .revision
+            .manual
+            .as_ref()
+            .is_some_and(|r| r.mode == SessionMode::Continue)
+            && self.session_for(id, &next.executor).is_none()
+    }
+
+    pub(super) fn withdraw_retry(&mut self, id: &str) {
+        self.last_mut(id).retry = super::Retry::None;
+        let revision = self.revision(id);
+        revision.automatic = None;
+        revision.status = Status::Failed {
+            reason: revision.manual.take().unwrap().reason,
+        };
+    }
+
     pub(super) fn switch(
         &mut self,
         plan: &mut Plan,
@@ -334,7 +356,7 @@ impl State {
             return Err(Rejection::Conflict);
         }
 
-        for (id, ..) in self.switch_steps(plan, rule) {
+        for (id, _, next) in self.switch_steps(plan, rule) {
             if let Some(Status::Running { attempt_id }) = self.status(&id)
                 && self.pending(attempt_id)
                 && self
@@ -348,6 +370,9 @@ impl State {
                 let (outcome, diagnostics) = Outcome::withdrawn_reservation();
                 self.reconcile(plan, &attempt, &outcome, &diagnostics, process)
                     .map_err(Rejection::Request)?;
+            }
+            if self.revokes_continuation(&id, &next) {
+                self.withdraw_retry(&id);
             }
         }
         self.switches.push(rule.clone());

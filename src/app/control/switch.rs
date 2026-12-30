@@ -131,15 +131,19 @@ impl Session {
                 }
                 _ => None,
             };
-            let next_step = matches!(status, Some(Status::Failed { .. })).then(|| {
-                if self.state.retryable(plan, &node_id).is_ok() {
-                    let command = step_args("retry", id, &node_id);
-                    retry.get_or_insert_with(|| command.clone());
-                    command
-                } else {
-                    args(["resume", "--run", id])
-                }
-            });
+            let continuation_revoked = self.state.revokes_continuation(&node_id, &after);
+            let next_step = (continuation_revoked || matches!(status, Some(Status::Failed { .. })))
+                .then(|| {
+                    if continuation_revoked || self.state.retryable(plan, &node_id).is_ok() {
+                        let command = step_args("retry", id, &node_id);
+                        if continuation_revoked || retry.is_none() {
+                            retry = Some(command.clone());
+                        }
+                        command
+                    } else {
+                        args(["resume", "--run", id])
+                    }
+                });
             let policy = plan.agent_retry(&node_id, &after.executor);
             let next_retry = plan.nodes[&node_id].retry_change(policy.clone());
             steps.push(SwitchedStep {
@@ -147,6 +151,7 @@ impl Session {
                 before,
                 after,
                 active: active_attempt_id.is_some(),
+                continuation_revoked,
                 active_attempt_id,
                 next_step,
                 next_retry,

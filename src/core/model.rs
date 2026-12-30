@@ -650,6 +650,13 @@ pub(crate) struct Automatic {
     pub due_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SessionMode {
+    Continue,
+    New,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum RetryOrigin {
@@ -672,6 +679,9 @@ pub(crate) struct Action {
     pub reuse: Option<Reuse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryOrigin>,
+    // Unlike the retry charge this follows a replacement reservation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<SessionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     pub job_id: String,
@@ -784,6 +794,8 @@ pub(crate) enum Event {
         node_id: String,
         #[serde(rename = "attemptId")]
         attempt_id: String,
+        #[serde(rename = "sessionMode")]
+        session_mode: SessionMode,
         cursor: usize,
         resume: bool,
     },

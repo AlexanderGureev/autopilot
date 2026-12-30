@@ -91,7 +91,9 @@ pub(super) const CANCEL: Key = Key(
 pub(super) const RETRY: Key = Key(
     "R",
     msg!("Retry"),
-    msg!("On the graph open the step’s question or a failed agent’s retry proposal"),
+    msg!(
+        "Open the step’s question or retry proposal. Choose a session with 1 or 2, then press Enter to confirm"
+    ),
 );
 pub(super) const COMMAND: Key = Key(
     ":",

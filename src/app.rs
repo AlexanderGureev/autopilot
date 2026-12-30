@@ -132,8 +132,8 @@ pub(crate) use crate::core::{
     GitScheme, Import, InputSchema, Intent, Job, Launch, Location, Map, Material, ModelSettings,
     Names, Operation, Origin, Outcome, PackageBinding, PackageInfo, PackageRev, PackageSources,
     Phase, Plan, ProgramStart, Project, Proof, Queue, QueueWorkspace, Record, Resolved, RetryCause,
-    RetryPolicy, Site, Source, Sources, Status, Switch, SwitchChange, SwitchScope, Target,
-    Task as AgentTask, Turn, Values, Work, Workflow, is_commit_oid, validate_git_url,
+    RetryPolicy, SessionMode, Site, Source, Sources, Status, Switch, SwitchChange, SwitchScope,
+    Target, Task as AgentTask, Turn, Values, Work, Workflow, is_commit_oid, validate_git_url,
 };
 
 pub(crate) trait Recovery {

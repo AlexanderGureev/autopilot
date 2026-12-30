@@ -597,7 +597,7 @@ impl Running {
         let mut event = if let Some(provider) = self.provider {
             let outcome = match provider.parse(&self.stdout, self.expected.as_deref(), exit_code) {
                 Ok(provider::Reply::Lost) => Outcome::Lost {
-                    message: "session lost, restoring in a fresh session".into(),
+                    message: "provider session unavailable".into(),
                 },
                 Ok(provider::Reply::Response {
                     session,

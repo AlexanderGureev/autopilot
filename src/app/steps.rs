@@ -194,6 +194,7 @@ pub(crate) struct Completion<'a> {
     pub finished: Option<u64>,
     pub outcome: &'a Outcome,
     pub diagnostics: &'a Diagnostics,
+    pub(super) session: Option<&'a str>,
     pub(super) withdrawn: bool,
 }
 
@@ -387,7 +388,7 @@ impl Session {
         let record = &self.history[index];
         record.changes.iter().filter_map(move |(node, status)| {
             if matches!(record.event, Event::Switch { .. })
-                && matches!(status, Status::Waiting)
+                && matches!(status, Status::Waiting | Status::Failed { .. })
                 && let Some(Status::Running { attempt_id }) = self.history[..index]
                     .iter()
                     .rev()
@@ -417,6 +418,7 @@ impl Session {
                         let (outcome, diagnostics) = self.state.receipt(id).unwrap();
                         Completion {
                             id,
+                            session: self.state.confirmed_session(id),
                             withdrawn: self.state.withdrawn(id),
                             finished: (!matches!(record.event, Event::Reconciled { .. }))
                                 .then_some(record.time),
@@ -589,7 +591,7 @@ impl Attempt<'_> {
 
     pub fn session<'a>(&'a self, observed: Option<&'a str>) -> Option<&'a str> {
         if let Some(result) = self.result {
-            return result.diagnostics.session.as_deref();
+            return result.session;
         }
         // A requested session is not a confirmation from the current process.
         observed.filter(|s| {

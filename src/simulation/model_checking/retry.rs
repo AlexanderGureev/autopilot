@@ -3,7 +3,10 @@ use super::protocol::{
     protocol_events, succeeded, success, unknown,
 };
 use super::{Effect, Examples, begin, explore, probe, retry_question};
-use crate::app::{Answer, Diagnostics, Event, Intent, Outcome, Session, Status, Values};
+use crate::app::{
+    Answer, Diagnostics, Event, Intent, Outcome, Session, SessionMode, Status, Values,
+    control::RetryProposal,
+};
 use crate::message::Message;
 use crate::simulation::{Simulation, site};
 
@@ -176,8 +179,7 @@ pub(in crate::simulation) fn run(
     examples.finish(run)
 }
 
-// Both clients submit the identical decision. Keep the original event
-// addressable after every write, including a successful first confirmation.
+// Keep both confirmations of the original version addressable after every write.
 fn known_failure(run: &str) -> Result<(), Message> {
     let started = begin(&Session::new(super::agent_plan()?), run)?;
     let first = super::original(&started, "one")?;
@@ -197,12 +199,20 @@ fn known_failure(run: &str) -> Result<(), Message> {
         &Event::Finished {
             attempt_id: first.attempt_id.clone(),
             outcome: crate::simulation::queue::failed(),
-            diagnostics: crate::simulation::stopped(),
+            diagnostics: Diagnostics {
+                session: Some("session".into()),
+                ..crate::simulation::answers::diagnostics(0, 1, String::new())
+            },
         },
     )?;
-    let retry = root.retry_proposal(run, "one")?.event();
-    reissue(&root, run, Some(retry.clone()), &site)?;
-    let mut reached = [false; 3];
+    let proposal = root.retry_proposal(run, "one")?;
+    if proposal.session_choices.len() != 2 {
+        return Err("INV-007: missing choice after provider refusal".into());
+    }
+    let retry = proposal.event(0);
+    let new = proposal.event(1);
+    reissue(&root, run, Some(&proposal), &site)?;
+    let mut reached = [false; 5];
     explore(
         root,
         run,
@@ -210,6 +220,7 @@ fn known_failure(run: &str) -> Result<(), Message> {
         |s| {
             let mut events = vec![
                 ("Retry".into(), retry.clone()),
+                ("New".into(), new.clone()),
                 ("Pause".into(), Event::Pause),
                 ("Resume".into(), Event::Resume),
                 ("Stop".into(), Event::Stop),
@@ -226,9 +237,9 @@ fn known_failure(run: &str) -> Result<(), Message> {
             let fresh = s
                 .retry_proposal(run, "one")
                 .ok()
-                .map(|p| p.event())
+                .map(|p| p.event(0))
                 .filter(|e| e != &retry);
-            let width = 7 + usize::from(fresh.is_some());
+            let width = 8 + usize::from(fresh.is_some());
             if let Some(event) = fresh {
                 events.push(("Fresh".into(), event));
             }
@@ -238,6 +249,8 @@ fn known_failure(run: &str) -> Result<(), Message> {
             let mut paused = false;
             let mut cancelled = false;
             let mut approvals = 0;
+            let mut choice = None;
+            let mut admitted = false;
             let mut issues = 0;
             for r in branch.history.iter().skip(3) {
                 match &r.event {
@@ -245,24 +258,41 @@ fn known_failure(run: &str) -> Result<(), Message> {
                     Event::Cancel => cancelled = true,
                     Event::Resume => paused = false,
                     Event::Retry {
-                        resume, attempt_id, ..
+                        resume,
+                        attempt_id,
+                        session_mode,
+                        ..
                     } => {
                         if *resume != paused || *attempt_id != first.attempt_id || cancelled {
                             return Err("INV-021: consent for wrong mode or attempt".into());
                         }
                         paused = false;
                         approvals += 1;
+                        choice = Some(*session_mode);
                     }
                     Event::Admit { attempt_id, .. }
-                        if paused || cancelled || issues != 1 || attempt_id != "1:one:2" =>
+                        if paused
+                            || cancelled
+                            || issues != 1
+                            || admitted
+                            || attempt_id != "1:one:2" =>
                     {
                         return Err("INV-003/014: admission without live reservation".into());
                     }
+                    Event::Admit { .. } => admitted = true,
                     _ => {}
                 }
                 for a in super::starts(r) {
                     issues += 1;
-                    if paused || cancelled || approvals != 1 || issues != 1 || a.retry.is_none() {
+                    if paused
+                        || cancelled
+                        || approvals != 1
+                        || issues != 1
+                        || a.retry.is_none()
+                        || a.session_mode != choice
+                        || a.session.as_deref()
+                            != (choice == Some(SessionMode::Continue)).then_some("session")
+                    {
                         return Err("INV-021: invalid dispatch on consent".into());
                     }
                 }
@@ -273,10 +303,13 @@ fn known_failure(run: &str) -> Result<(), Message> {
             reached[0] |= path == ["Retry", "Wake", "Admit"] && effect == Effect::Recorded;
             reached[1] |= path == ["Retry", "Retry"] && effect == Effect::Conflict;
             reached[2] |= path == ["Stop", "Fresh", "Wake", "Admit"] && effect == Effect::Recorded;
+            reached[3] |=
+                path == ["New", "Wake", "Admit"] && admitted && choice == Some(SessionMode::New);
+            reached[4] |= path == ["Retry", "New"] && effect == Effect::Conflict;
             Ok(())
         },
     )?;
-    if reached != [true; 3] {
+    if reached != [true; 5] {
         return Err(format!("INV-021: missing witness {reached:?}").into());
     }
     Ok(())
@@ -316,6 +349,7 @@ fn delayed(admitted: &Session, run: &str, site: crate::app::Site) -> Result<(), 
                             Event::Retry {
                                 node_id: "one".into(),
                                 attempt_id: first.into(),
+                                session_mode: crate::app::SessionMode::New,
                                 cursor: s.history.len(),
                                 resume: s.state.paused(),
                             },
@@ -633,12 +667,13 @@ fn check(parent: &Session, event: &Event, effect: Effect, branch: &Session) -> R
 fn reissue(
     root: &Session,
     run: &str,
-    retry: Option<Event>,
+    retry: Option<&RetryProposal>,
     site: &crate::app::Site,
 ) -> Result<(), Message> {
     let manual = retry.is_some();
     let depth = if manual { 5 } else { 3 };
     let mut reached = [false; 2];
+    let mut revoked = false;
     let mut frontier = super::Frontier::new(root.clone(), depth);
     for _ in 0..depth {
         frontier.advance(
@@ -655,8 +690,9 @@ fn reissue(
                     ("stop".into(), Event::Stop),
                     ("resume".into(), Event::Resume),
                 ];
-                if let Some(event) = &retry {
-                    events.push(("retry".into(), event.clone()));
+                if let Some(p) = retry {
+                    events.push(("retry".into(), p.event(1)));
+                    events.push(("continue".into(), p.event(0)));
                 }
                 for n in 2..=3 {
                     events.push((
@@ -667,16 +703,22 @@ fn reissue(
                         },
                     ));
                 }
-                (7 + usize::from(manual), events)
+                (7 + 2 * usize::from(manual), events)
             },
             |path, _, _, effect, s| {
                 let mut executor = "codex";
                 let mut admitted = 0;
                 let mut marks = 0;
                 let mut issues = 0;
+                let mut choice = None;
+                let mut withdrawn = false;
                 for r in &s.history[3..] {
                     match &r.event {
-                        Event::Switch { .. } => executor = "claude",
+                        Event::Retry { session_mode, .. } => choice = Some(*session_mode),
+                        Event::Switch { .. } => {
+                            executor = "claude";
+                            withdrawn |= choice == Some(SessionMode::Continue) && admitted == 0;
+                        }
                         Event::Admit { attempt_id, .. } => {
                             admitted += 1;
                             let a = s
@@ -685,7 +727,8 @@ fn reissue(
                                 .flat_map(super::starts)
                                 .find(|a| a.attempt_id == *attempt_id)
                                 .ok_or("missing retry")?;
-                            if a.assignment.provider() != Some(executor)
+                            if withdrawn
+                                || a.assignment.provider() != Some(executor)
                                 || admitted > 1
                                 || marks != 1
                             {
@@ -697,10 +740,36 @@ fn reissue(
                     for a in super::starts(r) {
                         issues += 1;
                         marks += usize::from(a.retry.is_some());
+                        if withdrawn
+                            || manual
+                                && (choice.is_none()
+                                    || a.session_mode != choice
+                                    || a.session.as_deref()
+                                        != (choice == Some(SessionMode::Continue))
+                                            .then_some("session"))
+                        {
+                            return Err(
+                                "INV-007: changed session or dispatch after revocation".into()
+                            );
+                        }
                         if marks != 1 || issues > 2 || a.assignment.provider() != Some(executor) {
                             return Err("INV-021: wrong reservation or duplicate retry mark".into());
                         }
                     }
+                }
+                if path == ["continue", "wake", "switch", "wake", "admit2"] {
+                    let p = s.retry_proposal(run, "one")?;
+                    revoked = effect == Effect::Rejected
+                        && issues == 1
+                        && admitted == 0
+                        && p.attempt_id == "1:one:1"
+                        && p.cursor == s.history.len()
+                        && p.session_choices.len() == 1
+                        && p.session_choices[0].mode == SessionMode::New
+                        && matches!(
+                            s.state.receipt("1:one:2"),
+                            Some((Outcome::Unstarted { .. }, _))
+                        );
                 }
                 let prefix = if manual {
                     &["retry", "wake", "switch", "wake"][..]
@@ -719,8 +788,11 @@ fn reissue(
         )?;
     }
     frontier.finish()?;
-    if reached != [true; 2] {
-        return Err(format!("missing reissue witness manual={manual} {reached:?}").into());
+    if reached != [true; 2] || manual && !revoked {
+        return Err(format!(
+            "missing reissue witness manual={manual} {reached:?} revoked={revoked}"
+        )
+        .into());
     }
     Ok(())
 }

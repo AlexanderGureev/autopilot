@@ -52,6 +52,22 @@ pub(crate) struct State {
     result: Status,
 }
 
+pub(crate) struct RetryTarget<'a> {
+    pub action: &'a Action,
+    pub agent: AgentAssignment,
+    pub session: Option<&'a str>,
+    reason: &'a Message,
+}
+
+impl RetryTarget<'_> {
+    pub fn modes(&self) -> impl Iterator<Item = SessionMode> {
+        self.session
+            .map(|_| SessionMode::Continue)
+            .into_iter()
+            .chain([SessionMode::New])
+    }
+}
+
 impl Plan {
     pub fn empty_queue(&self) -> bool {
         self.queue.as_ref().is_some_and(|q| q.jobs.is_empty())
@@ -488,10 +504,31 @@ impl State {
     // starts a fresh batch, even if dispatch never becomes possible.
     pub fn current_attempt(&self, id: &str) -> Option<&Action> {
         let last = self.last(id)?;
+        if matches!(self.status(id), Some(Status::Failed { .. })) && last.closed_reservation() {
+            return Some(&self.retry_source(id)?.action);
+        }
         (last.batch == self.nodes[id].revision.batch).then_some(&last.action)
     }
 
-    pub fn retryable(&self, plan: &Plan, id: &str) -> Result<&Action, Message> {
+    fn session_for(&self, id: &str, provider: &str) -> Option<&str> {
+        let key = self.nodes[id].context.session_attempt.as_deref()?;
+        let attempt = self.attempt(key)?;
+        if attempt.action.assignment.provider() != Some(provider) {
+            return None;
+        }
+        self.run.session(attempt).ok().flatten()
+    }
+
+    // A reservation closed before admission did not replace the failed call.
+    fn retry_source(&self, id: &str) -> Option<&Attempt> {
+        self.history(id)
+            .iter()
+            .rev()
+            .take_while(|a| a.batch == self.nodes[id].revision.batch)
+            .find(|a| !a.closed_reservation())
+    }
+
+    pub fn retryable(&self, plan: &Plan, id: &str) -> Result<RetryTarget<'_>, Message> {
         plan.check_retry_path(id)?;
         if !self.begun() || self.closed() || self.mode == Mode::Abandon {
             return Err(msg!("A started open run is required. Check ap status"));
@@ -501,19 +538,19 @@ impl State {
                 "An assignment is being withdrawn. Reply through inbox and answer, finish the replacement with add --replace, or drop the withdrawal with a plain resume"
             ));
         }
-        if !matches!(self.status(id), Some(Status::Failed { .. })) {
+        let Some(Status::Failed { reason }) = self.status(id) else {
             return Err(msg!(
                 "Step {id} has no failure of its own. Check ap status and the questions in inbox",
                 id
             ));
-        }
-        let Some(action) = self.current_attempt(id) else {
+        };
+        let Some(last) = self.retry_source(id) else {
             return Err(msg!(
                 "The current turn has no attempt. Check inputs, outputs and the repair limit in inspect {id}",
                 id
             ));
         };
-        let last = self.last(id).unwrap();
+        let action = &last.action;
         if action.assignment.provider().is_none()
             || !action.work.as_ref().is_none_or(Work::producer)
         {
@@ -526,7 +563,7 @@ impl State {
                 "The attempt was withdrawn or timed out. Check its effects with inspect before a plain resume"
             ));
         }
-        if last.retry != Retry::None {
+        if self.last(id).unwrap().retry != Retry::None {
             return Err(msg!(
                 "The retry is already approved. Check its dispatch with ap status"
             ));
@@ -558,7 +595,13 @@ impl State {
                 "The materials have changed. Check the inputs in inspect again"
             ));
         }
-        Ok(action)
+        let agent = plan.agent(id).expect("compiled agent step");
+        Ok(RetryTarget {
+            action,
+            session: self.session_for(id, &agent.executor),
+            agent,
+            reason,
+        })
     }
 
     pub fn attempts(&self) -> Map<usize> {
@@ -627,6 +670,20 @@ impl State {
             if number > policy.limit {
                 msg!("The automatic retry limit is used up")
             } else if let Some(due_at) = self.run.time.checked_add(policy.delay_ms.unwrap()) {
+                if cause == RetryCause::Unstarted
+                    && let Some(mode) = last.action.session_mode
+                {
+                    let next = plan.agent(id).unwrap();
+                    if mode == SessionMode::Continue
+                        && self.session_for(id, &next.executor).is_none()
+                    {
+                        return Status::Failed { reason };
+                    }
+                    self.revision(id).manual = Some(PendingRetry {
+                        mode,
+                        reason: reason.clone(),
+                    });
+                }
                 self.last_mut(id).retry_cause = Some(cause);
                 self.revision(id).automatic = Some(Automatic {
                     cause,
@@ -899,6 +956,12 @@ impl State {
     pub fn receipt(&self, key: &str) -> Option<(&Outcome, &Diagnostics)> {
         let r = self.attempt(key)?.receipt.as_ref()?;
         Some((&r.outcome, &r.diagnostics))
+    }
+
+    pub fn confirmed_session(&self, key: &str) -> Option<&str> {
+        // A mismatch is recorded as a step failure at acceptance. Its raw
+        // diagnostic remains available, but is never a confirmed address.
+        self.run.session(self.attempt(key)?).ok().flatten()
     }
 
     pub fn assigned(&self, key: &str) -> Option<&Action> {
@@ -1419,14 +1482,8 @@ impl State {
                 .clone(),
             session: last
                 .and_then(|a| a.action.assignment.provider())
-                .and_then(|provider| {
-                    self.nodes[id]
-                        .context
-                        .session
-                        .as_ref()
-                        .filter(|s| s.provider == provider)
-                })
-                .map(|s| s.id.clone()),
+                .and_then(|provider| self.session_for(id, provider))
+                .map(str::to_owned),
             log: last.and_then(|a| a.receipt.as_ref()?.diagnostics.directory.clone()),
             turn: self.turn(id).cloned(),
             kind,
@@ -1611,6 +1668,7 @@ impl State {
                 last.retry = Retry::None;
             }
             let node = self.nodes.get_mut(id).unwrap();
+            node.revision.manual = None;
             let evidence = &mut node.context.evidence;
             let answer = evidence
                 .iter()
@@ -1883,6 +1941,17 @@ impl State {
                         break;
                     }
                 };
+                if self.nodes[&id].revision.manual.is_some()
+                    && (self
+                        .retry_source(&id)
+                        .is_none_or(|a| a.action.inputs != inputs)
+                        || plan
+                            .agent(&id)
+                            .is_none_or(|agent| self.revokes_continuation(&id, &agent)))
+                {
+                    self.withdraw_retry(&id);
+                    break;
+                }
                 if self.automatic(&id).is_some()
                     && self.current_attempt(&id).is_none_or(|a| a.inputs != inputs)
                 {
@@ -1928,14 +1997,17 @@ impl State {
 
         let assignment = (rule.assignment)(plan, &id, work.as_ref().map(|w| w.phase));
         let provider = assignment.provider();
-        let session = node
-            .context
-            .session
-            .as_ref()
-            .filter(|s| Some(s.provider.as_str()) == provider)
-            .map(|s| s.id.clone());
+        let session_mode = node.revision.manual.as_ref().map(|r| r.mode);
+        let session = match session_mode {
+            Some(SessionMode::New) => None,
+            _ => provider
+                .and_then(|p| self.session_for(&id, p))
+                .map(str::to_owned),
+        };
         let recovery = match provider {
-            Some(executor) if session.is_none() => self.transcript(&id, executor),
+            Some(executor) if session.is_none() => {
+                self.transcript(&id, executor, session_mode == Some(SessionMode::New))
+            }
             _ => Vec::new(),
         };
         let charge =
@@ -1952,6 +2024,11 @@ impl State {
                         details,
                     }),
                     None if a.retry == Retry::Authorized => {
+                        let attempt_id = if session_mode.is_some() {
+                            self.retry_source(&id).unwrap().action.attempt_id.clone()
+                        } else {
+                            attempt_id
+                        };
                         Some(RetryOrigin::Manual { attempt_id })
                     }
                     None => None,
@@ -1983,6 +2060,7 @@ impl State {
         let action = Action {
             reuse,
             retry,
+            session_mode,
             timeout_ms: if assignment.git() {
                 None
             } else {
@@ -2112,15 +2190,10 @@ impl State {
             diagnostics,
             ..
         } = last.receipt.as_deref().unwrap();
-        if let Some(provider) = last.started_agent() {
+        if last.started_agent().is_some() {
             let context = &mut self.nodes.get_mut(&id).unwrap().context;
-            if context
-                .session
-                .as_ref()
-                .is_some_and(|owner| owner.provider != provider)
-            {
-                context.session = None;
-            }
+            // Once the program may have run, only this turn can renew the binding.
+            context.session_attempt = None;
             if last.revoked() {
                 // A future handover must distinguish possible effects from accepted work.
                 context.evidence.push(Evidence::Attempt {
@@ -2194,31 +2267,17 @@ impl State {
 
         let action = &last.action;
         let context = &mut self.nodes.get_mut(&id).unwrap().context;
-        if let Some(provider) = action.assignment.provider() {
-            if let Some(session) = &diagnostics.session {
-                let mismatch = action
-                    .session
-                    .as_ref()
-                    .is_some_and(|previous| previous != session);
-                let fresh = self.run.sessions[provider][session] == attempt;
-
-                if mismatch || !fresh && action.session.is_none() {
-                    let reason = if mismatch {
-                        "provider session mismatch"
-                    } else {
-                        "provider reused a session from another assignment"
-                    };
-                    self.revision(&id).status = Status::Failed {
-                        reason: reason.into(),
-                    };
+        if action.assignment.provider().is_some() {
+            match self.run.session(last) {
+                Err(reason) => {
+                    self.revision(&id).status = Status::Failed { reason };
                     return Ok(());
                 }
-
-                context.session = Some(SessionOwner {
-                    provider: provider.into(),
-                    id: session.clone(),
-                });
-                context.recover = false;
+                Ok(Some(_)) => {
+                    context.session_attempt = Some(attempt.into());
+                    context.recover = false;
+                }
+                Ok(None) => {}
             }
             // A late confirmed result supersedes the earlier unknown receipt.
             context.evidence.retain(
@@ -2311,6 +2370,12 @@ impl State {
             }
             other => other,
         };
+        let restore_lost = action.session.is_some()
+            && action.session_mode != Some(SessionMode::Continue)
+            && !diagnostics.irreversible_effect
+            && diagnostics.pipe_errors.is_empty()
+            && diagnostics.agent_fact.is_none()
+            && !last.receipt.as_ref().unwrap().conflicting;
         let checkout_unresolved = last.unresolved();
         if let Some(action) = &checkout_action {
             self.note_tree_checkout(plan, &id, action, checkout_completed, checkout_unresolved);
@@ -2333,7 +2398,8 @@ impl State {
             }
             Outcome::Lost { message } => {
                 let context = &mut self.nodes.get_mut(&id).unwrap().context;
-                if context.session.take().is_some() {
+                context.session_attempt = None;
+                if restore_lost {
                     context.recover = true;
                     Status::Waiting
                 } else {
@@ -3121,6 +3187,7 @@ impl State {
                     |e| !matches!(e, Evidence::Attempt{attempt_id,..} if attempt_id == attempt),
                 );
                 node.revision.automatic = None;
+                node.revision.manual = None;
                 node.revision.status = Status::Running {
                     attempt_id: attempt.into(),
                 };
@@ -3170,9 +3237,11 @@ impl State {
                     let block = msg!("New evidence of effects forbids the automatic retry");
                     self.last_mut(&id).retry_block = Some(block.clone());
                     self.revision(&id).automatic = None;
+                    self.revision(&id).manual = None;
                     self.revision(&id).status = Status::Failed { reason: block };
                 } else if self.last(&id).is_some_and(|a| a.retry != Retry::None) {
                     self.last_mut(&id).retry = Retry::None;
+                    self.revision(&id).manual = None;
                     self.revision(&id).status = Status::Failed {
                         reason: "new evidence, reconcile again".into(),
                     };
@@ -3473,20 +3542,29 @@ pub(crate) fn decide(
                 return Err(Rejection::Request("invalid execution site".into()));
             }
             state.last_mut(&action.node_id).site = Some(site.clone());
+            state.revision(&action.node_id).manual = None;
         }
         Event::Retry {
             node_id,
             attempt_id,
+            session_mode,
             resume,
             ..
         } => {
-            let action = previous
+            let target = previous
                 .retryable(&effective, node_id)
                 .map_err(Rejection::Request)?;
-            if &action.attempt_id != attempt_id || *resume != previous.paused() {
+            if &target.action.attempt_id != attempt_id
+                || *resume != previous.paused()
+                || !target.modes().any(|m| m == *session_mode)
+            {
                 return Err(Rejection::Conflict);
             }
             state.mode = Mode::Normal;
+            state.revision(node_id).manual = Some(PendingRetry {
+                mode: *session_mode,
+                reason: target.reason.clone(),
+            });
             state.last_mut(node_id).retry = Retry::Authorized;
             state.reopen(&effective, node_id);
             state.release();

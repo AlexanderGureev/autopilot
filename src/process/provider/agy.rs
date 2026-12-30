@@ -128,10 +128,13 @@ impl Adapter for Agy {
         expected: Option<&str>,
         exit_code: i32,
     ) -> Result<Reply, String> {
-        if exit_code != 0 {
-            return Err(format!("agy CLI exited with code {exit_code}"));
-        }
-        self.turn(stdout, expected).map_err(|e| format!("agy: {e}"))
+        self.turn(stdout, expected, exit_code).map_err(|e| {
+            if exit_code != 0 {
+                format!("agy CLI exited with code {exit_code}")
+            } else {
+                format!("agy: {e}")
+            }
+        })
     }
 
     fn message_from_result(&self) -> bool {
@@ -220,7 +223,7 @@ impl Adapter for Agy {
 }
 
 impl Agy {
-    fn turn(&self, stdout: &File, expected: Option<&str>) -> Result<Reply, String> {
+    fn turn(&self, stdout: &File, expected: Option<&str>, exit_code: i32) -> Result<Reply, String> {
         let mut session = None;
         let mut eligible = true;
         let mut result = None;
@@ -231,6 +234,11 @@ impl Agy {
                 && !super::denied(&event["step_update"]["tool_info"]);
             if result.is_some() {
                 return Err("unexpected event after result".into());
+            }
+            if let Some(id) = event.get("conversation_id")
+                && session.is_some()
+            {
+                session_id(id, session.as_deref())?;
             }
             match event["event"].as_str() {
                 Some("init") if session.is_none() => {
@@ -243,10 +251,23 @@ impl Agy {
                     let value = &mut event["result"];
                     eligible &= !super::denied(value);
                     session_id(&value["conversation_id"], session.as_deref())?;
-                    if value["status"] != "SUCCESS" || !value["error"].is_null() {
+                    if value["status"] == "ERROR" && value["structured_output"].is_null() {
+                        let message = if exit_code == 0 {
+                            "agy: CLI reported an error".into()
+                        } else {
+                            format!("agy CLI exited with code {exit_code}")
+                        };
+                        result = Some(Reply::Response {
+                            session: session.clone(),
+                            outcome: crate::app::Outcome::Failed { message },
+                            fact: None,
+                        });
+                        return Ok(());
+                    }
+                    if exit_code != 0 || value["status"] != "SUCCESS" || !value["error"].is_null() {
                         return Err("CLI reported an error".into());
                     }
-                    if value["structured_output"].is_null() {
+                    let response = if value["structured_output"].is_null() {
                         // A denied tool doesn't invalidate an otherwise valid verdict.
                         // Report only the category, never the path or provider text.
                         let detail = match value["denied_actions"].as_array() {
@@ -258,24 +279,21 @@ impl Agy {
                             }
                             _ => "",
                         };
-                        result = Some(Err(format!("result.structured_output is missing{detail}")));
+                        Err(format!("result.structured_output is missing{detail}"))
                     } else {
-                        result = Some(strict_reply(
-                            value["structured_output"].take(),
-                            &mut eligible,
-                        ));
-                    }
+                        strict_reply(value["structured_output"].take(), &mut eligible)
+                    };
+                    result = Some(super::confirmed(
+                        session.clone().unwrap(),
+                        response.map_err(|e| format!("agy: {e}")),
+                        eligible,
+                    ));
                 }
                 _ => return Err("invalid event sequence".into()),
             }
             Ok(())
         })?;
-        Ok(super::confirmed(
-            session.ok_or("missing init")?,
-            result
-                .ok_or("missing result")?
-                .map_err(|e| format!("agy: {e}")),
-            eligible,
-        ))
+        session.ok_or("missing init")?;
+        result.ok_or_else(|| "missing result".into())
     }
 }

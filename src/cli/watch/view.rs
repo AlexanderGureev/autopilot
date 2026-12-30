@@ -1271,15 +1271,20 @@ impl Browser {
                     "This cannot be resumed. External effects remain.\n1  Cancel\n2  Cancel and clean\nEsc  Back without changes"
                 )),
             ),
-            Page::Retry(p) => (
-                tr!(locale, "Agent retry"),
-                confirm(SUBMIT.0),
-                lines(&crate::cli::observation::proposal(
+            Page::Retry(p, selected) => {
+                let mut items = lines(&crate::cli::observation::proposal(
                     locale,
                     p,
                     frame.status.run_id.as_deref().unwrap(),
-                )),
-            ),
+                ));
+                items.push(Item::Gap);
+                items.push(Item::Text(
+                    GOLD,
+                    crate::cli::observation::choices(locale, p, *selected),
+                ));
+                items.push(Item::Text(BOLD, confirm(SUBMIT.0)));
+                (tr!(locale, "Agent retry"), String::new(), items)
+            }
             Page::Preview(text, ..) | Page::Switch(text, ..) => {
                 (tr!(locale, "Preview"), confirm(CONFIRM.0), lines(text))
             }

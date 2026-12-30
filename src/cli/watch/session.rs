@@ -406,7 +406,7 @@ fn conclusion(
                 items.push(Item::Gap);
             }
         }
-        Outcome::Failed { message } if compact => {
+        Outcome::Failed { message } if compact && attempt.agent_message().is_some() => {
             items.push(Item::Moment(
                 t.clone(),
                 RED,

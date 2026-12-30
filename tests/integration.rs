@@ -1803,6 +1803,14 @@ fn retry(dir: &Sandbox, id: &str, step: &str, code: i32) -> Value {
 // Only the provider's exported messages establish which request was actually
 // sent. A refused export must not advance the address used by the next probe.
 fn open_code_retry() {
+    let refusal = open_code_project();
+    refusal.write("mode", "firstError");
+    let failed = refusal.cli(&["run", "--workflow", "w"], 1);
+    let id = failed["runId"].as_str().unwrap();
+    let p = refusal.cli(&["retry", "ask", "--run", id], 3);
+    assert_eq!(p["data"]["sessionChoices"][0]["mode"], "new");
+    assert!(!p.to_string().contains("hidden-first"));
+
     let dir = open_code_project();
     let workflow = fs::read_to_string(dir.root.path().join("workflows/w.toml")).unwrap();
     dir.write(
@@ -1824,6 +1832,7 @@ fn open_code_retry() {
     let same = dir.cli(&["retry", "ask", "--run", id], 3);
     assert_eq!(same["data"], show["data"]);
     assert!(same["data"].get("confirmation").is_none());
+    assert!(same["data"].get("sessionChoices").is_none());
     assert!(
         dir.start(&["retry", "ask", "--run", id])
             .wait(3)
@@ -1842,8 +1851,10 @@ fn open_code_retry() {
     assert_eq!(automatic["data"]["retry"]["attemptId"], "1:ask:4");
     assert_eq!(automatic["data"]["retry"]["cause"], "invalidResponse");
     assert_eq!(automatic["data"]["retry"]["number"], 1);
-    for mode in ["stale", "otherNode"] {
+    for mode in ["stale", "otherNode", "idleError"] {
         dir.write("mode", mode);
+        let p = dir.cli(&["retry", "ask", "--run", id], 3);
+        assert_eq!(p["data"]["sessionChoices"][0]["mode"], "continue");
         retry(&dir, id, "ask", 1);
         assert_eq!(provider_calls(&dir, "ask").len(), 5);
     }
@@ -1870,7 +1881,7 @@ fn open_code_retry() {
     for call in &calls[3..] {
         assert_eq!(call["task"]["request"]["answer"], "Use A");
     }
-    assert_eq!(provider_calls(&dir, "export").len(), 8);
+    assert_eq!(provider_calls(&dir, "export").len(), 9);
 }
 
 fn retry_schema(dir: &Sandbox, response: &Value) {
@@ -1902,6 +1913,7 @@ fn invalid_agy(dir: &Sandbox) {
         graph.push_str(&format!("[[nodes]]\nid='{node}'\nuses='plain@1'\n[[nodes]]\nid='next-{node}'\nuses='next@1'\nafter=['{node}']\n"));
     }
     let cases = [
+        "refused",
         "text",
         "denied",
         "cut",
@@ -1965,6 +1977,20 @@ fn invalid_agy(dir: &Sandbox) {
             ),
             _ => assert!(reason.contains("agy"), "{name}: {reason}"),
         }
+    }
+    retry(dir, id, "refused", 1);
+    let calls = provider_calls(dir, "refused");
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|v| v == [json!("--conversation"), json!("chat-refused")])
+    );
+    for node in ["cut", "status", "wrongStep", "exit"] {
+        let p = dir.cli(&["retry", node, "--run", id], 3);
+        assert_eq!(p["data"]["sessionChoices"][0]["mode"], "new", "{node}");
     }
     let logs = dir
         .cli(&["logs", "1", "--run", id, "--tail", "100"], 0)
@@ -2711,6 +2737,18 @@ if ($node eq "contradiction") {
         api_error=>"authentication_error",api_error_status=>429,error=>{code=>"busy"}});
     exit 1;
 }
+if ($node eq "refusal") {
+    print encode_json({type=>"system",session_id=>"own"}),"\n";
+    print encode_json({type=>"result",parent_tool_use_id=>"sub",session_id=>"child"}),"\n";
+    my $result = {type=>"result",is_error=>JSON::PP::true,result=>"never-record-901487"};
+    if (grep { $_ eq "--resume" } @ARGV) {
+        $result->{api_error_status}=429;
+    } else {
+        $result->{session_id}="own";
+    }
+    print encode_json($result);
+    exit 1;
+}
 if ($q->{nodeId} eq "busy") {
     print encode_json({type=>"result",is_error=>JSON::PP::true,
         api_error_status=>429,result=>"never-record-901487"});
@@ -2931,6 +2969,7 @@ uses="other@1"
     );
     dir.cli(&["cancel", "--run", run["runId"].as_str().unwrap()], 0);
     let cases = [
+        ("refusal", "CLI error"),
         ("empty", "invalid provider session ID"),
         ("broken", "malformed JSON"),
         ("ambiguous", "ambiguous provider response"),
@@ -2984,6 +3023,25 @@ uses="other@1"
             reason.as_str().is_some_and(|s| s.contains(cause)),
             "{node}: {reason}"
         );
+    }
+    self::retry(dir, id, "refusal", 1);
+    let calls = provider_calls(dir, "refusal");
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|v| v == [json!("--resume"), json!("own")])
+    );
+    let no_id = dir.cli(&["inspect", "--run", id, "--attempt", "1:refusal:2"], 0);
+    assert_eq!(no_id["data"]["requestedSession"], "own");
+    assert_eq!(no_id["data"]["session"]["status"], "unknown");
+    assert_eq!(no_id["data"]["retryCause"], "transient");
+    for node in ["refusal", "nested", "mismatch"] {
+        let p = dir.cli(&["retry", node, "--run", id], 3);
+        assert_eq!(p["data"]["sessionChoices"][0]["mode"], "new", "{node}");
+        assert!(!p.to_string().contains("never-record"));
     }
     dir.cli(&["cancel", "--run", bad["runId"].as_str().unwrap()], 0);
     dir.write(
@@ -3205,14 +3263,20 @@ fn codex_reconnect(dir: &Sandbox) {
 my $q=decode_json(do {local $/; <STDIN>})->{request};
 my $node=$q->{nodeId};
 open my $calls, ">>", "$node.calls" or die;
-print $calls encode_json($q),"\n";
+print $calls encode_json({argv=>\@ARGV, request=>$q}),"\n";
 close $calls or die;
 
 sub emit { print encode_json($_),"\n" for @_ }
+if ($node eq "reported" && grep { $_ eq "resume" } @ARGV) {
+    emit({type=>"error",error=>{code=>"session_not_found"}});
+    exit 1;
+}
 my $reply=$node eq "reported" ? {status=>"failed",message=>"task failed"} :
     {status=>"completed",message=>"ok",outputs=>{}};
 my $msg={type=>"item.completed",item=>{type=>"agent_message",text=>encode_json({response=>$reply})}};
+$msg->{thread_id}="other" if $node eq "foreignThread";
 emit({type=>"thread.started",thread_id=>$node},{type=>"turn.started"});
+emit({type=>"turn.started"}) if $node eq "doubleTurn";
 emit($msg) if $node eq "stale";
 if ($node eq "recover") {
     emit({type=>"error",message=>"Reconnecting... waiting for network (connection failed)"});
@@ -3224,8 +3288,13 @@ if ($node eq "fallback") {
     emit({type=>"item.completed",item=>{id=>"item_303",type=>"error",severity=>"warning",
         message=>"Falling back from WebSockets to HTTPS transport. private details"}});
 }
-if ($node eq "exhausted") {
+if ($node =~ /^(exhausted|twiceFailed|afterFailure|brokenEnd|both)$/) {
+    emit({type=>"error",message=>"private transport details"});
     emit({type=>"turn.failed",error=>{message=>"request timed out"}});
+    emit({type=>"turn.failed"}) if $node eq "twiceFailed";
+    emit($msg) if $node eq "afterFailure";
+    emit({type=>"turn.completed"}) if $node eq "both";
+    print "{" if $node eq "brokenEnd";
     exit 1;
 }
 emit({type=>"error",message=>"connection failed"}) if $node eq "fatal";
@@ -3281,6 +3350,12 @@ after=["recover","fallback"]
 
     let failures = [
         ("exhausted", "turn.failed"),
+        ("twiceFailed", "turn.failed"),
+        ("doubleTurn", "ambiguous Codex turn"),
+        ("foreignThread", "different provider session"),
+        ("afterFailure", "turn.failed"),
+        ("both", "turn.failed"),
+        ("brokenEnd", "JSON"),
         ("stale", "missing final Codex message"),
         ("commentary", "missing final Codex message"),
         ("incomplete", "missing Codex turn.completed"),
@@ -3307,6 +3382,71 @@ after=["recover","fallback"]
         );
         assert_eq!(provider_calls(dir, node).len(), 1, "{node}");
     }
+    let id = interrupted["runId"].as_str().unwrap();
+    let issues = interrupted["data"]["status"]["attention"]
+        .as_array()
+        .unwrap();
+    for (step, reason) in [
+        ("exhausted", "Agent call error"),
+        ("reported", "The agent reported a failure"),
+    ] {
+        let issue = issues.iter().find(|v| v["nodeId"] == step).unwrap();
+        assert_eq!(issue["reason"], reason);
+    }
+    let info = dir.cli(&["inspect", "--run", id, "--attempt", "1:exhausted:1"], 0);
+    assert_eq!(info["data"]["session"], "exhausted");
+    assert_eq!(info["data"]["exitCode"], 1);
+    assert!(
+        info["data"]["problem"]["line"]
+            .as_str()
+            .unwrap()
+            .contains("Executor error")
+    );
+    assert!(!info.to_string().contains("private transport"));
+    for node in [
+        "twiceFailed",
+        "doubleTurn",
+        "foreignThread",
+        "afterFailure",
+        "both",
+        "brokenEnd",
+        "incomplete",
+    ] {
+        let p = dir.cli(&["retry", node, "--run", id], 3);
+        assert_eq!(p["data"]["sessionChoices"][0]["mode"], "new", "{node}");
+    }
+    retry(dir, id, "exhausted", 1);
+    let calls = provider_calls(dir, "exhausted");
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|v| v == [json!("resume"), json!("exhausted")])
+    );
+    let logs = dir.cli(&["logs", "exhausted", "--run", id], 0);
+    assert!(
+        !logs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "message")
+    );
+    let info = dir.cli(&["inspect", "--run", id, "--attempt", "1:reported:1"], 0);
+    assert_eq!(info["data"]["lastActivity"]["kind"], "message");
+    assert_eq!(info["data"]["lastActivity"]["line"], "task failed");
+    let lost = retry(dir, id, "reported", 1);
+    assert_eq!(
+        lost["data"]["state"]["nodes"]["reported"]["status"],
+        "failed"
+    );
+    let refusal = dir.cli(&["inspect", "--run", id, "--attempt", "1:reported:2"], 0);
+    assert_eq!(refusal["data"]["outcome"]["status"], "lost");
+    assert_eq!(refusal["data"]["requestedSession"], "reported");
+    assert_eq!(provider_calls(dir, "reported").len(), 2);
+    let p = dir.cli(&["retry", "reported", "--run", id], 3);
+    assert_eq!(p["data"]["sessionChoices"][0]["mode"], "new");
 }
 
 // Only concurrent CLI processes can release the driver lease between the
@@ -3551,6 +3691,8 @@ instruction="write"
     let first = dir.cli(&["run", "--workflow", "one"], 1);
     let run = first["runId"].as_str().unwrap();
     let old = dir.cli(&["retry", "write", "--run", run], 3);
+    assert_eq!(old["data"]["sessionChoices"][0]["mode"], "continue");
+    assert!(!old.to_string().contains("old-private"));
     let cursor = || dir.cli(&["status", "--run", run], 0)["data"]["cursor"].clone();
     let version = cursor();
     dir.write("autopilot.toml",&format!("{project}\n[agents.editor]\nexecutor='codex'\nargs=['--fixture']\nmodel='model-v'\neffort='low'\n"));
@@ -3603,6 +3745,8 @@ instruction="write"
     assert_eq!(stale["error"]["code"], "version_conflict");
     let new = dir.cli(&["retry", "write", "--run", run], 3);
     retry_schema(dir, &new);
+    assert_eq!(new["data"]["sessionChoices"].as_array().unwrap().len(), 1);
+    assert_eq!(new["data"]["sessionChoices"][0]["mode"], "new");
     let assignment = &saved["data"]["steps"][0]["after"];
     assert_eq!(new["data"]["executor"], "claude");
     assert_eq!(&new["data"]["nextAgent"], assignment);
@@ -3620,6 +3764,13 @@ instruction="write"
     );
     assert_eq!(&step["data"]["nodes"]["write"]["nextAgent"], assignment);
     let blocked = retry(dir, run, "write", 3);
+    assert!(
+        blocked["data"]["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["event"]["sessionMode"] == "new")
+    );
     let question = blocked["data"]["status"]["attention"][0]["requestId"]
         .as_str()
         .unwrap();

@@ -1312,7 +1312,7 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
     let mut changed = branch.clone();
     send(&mut changed, Event::Resume)?;
     ensure(
-        send(&mut changed, old.event()).is_err(),
+        send(&mut changed, old.event(0)).is_err(),
         "retry after mode change",
     )?;
     replace(&mut branch, &agents)?;
@@ -1325,7 +1325,7 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
         let history = branch.report();
         ensure(
             branch.retry_proposal("run", step).is_err()
-                && send(&mut branch, old.event()).is_err()
+                && send(&mut branch, old.event(0)).is_err()
                 && branch.report() == history,
             "INV-026: retry cancelled withdrawal",
         )?;
@@ -1339,7 +1339,7 @@ pub(super) fn run(seed: u64) -> Result<Session, Message> {
     )?;
     finish(&mut branch, step, failed())?;
     ensure(
-        send(&mut branch, old.event()).is_err()
+        send(&mut branch, old.event(0)).is_err()
             && branch.retry_proposal("run", step)?.attempt_id != old.attempt_id,
         "retry crossed generation",
     )?;

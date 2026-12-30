@@ -238,9 +238,10 @@ pub(super) fn watch<H: Host>(
                 break;
             };
             if code == 2 {
-                ui.result(Err(Failure::request(msg!(
+                ui.message = Some(Note::Info(tr!(
+                    locale,
                     "Check the updated state and open the proposal again with R"
-                ))));
+                )));
             } else if code != 0 || !reader.refresh()? {
                 break;
             }
@@ -251,24 +252,31 @@ pub(super) fn watch<H: Host>(
     Ok(false)
 }
 
-pub(super) fn confirm(locale: &Locale, text: &str) -> Result<bool, Failure> {
+pub(super) fn confirm_retry(
+    locale: &Locale,
+    p: &RetryProposal,
+    id: &str,
+) -> Result<Option<usize>, Failure> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(io_error)?;
     let saved = termios::tcgetattr(io::stdin()).map_err(io_error)?;
     let mut raw = saved.clone();
     raw.make_raw();
     termios::tcsetattr(io::stdin(), OptionalActions::Now, &raw).map_err(io_error)?;
     let stdin = io::stdin();
-    let result: io::Result<bool> = (|| {
+    let result: io::Result<Option<usize>> = (|| {
+        let mut selected = 0;
+        let text = super::observation::proposal(locale, p, id);
         writeln!(
             io::stdout(),
-            "{}\r\nEnter  {}    Esc  {}\r",
+            "{}\r\n{}\r\nEnter  {}    Esc  {}\r",
             text.replace('\n', "\r\n"),
+            super::observation::choices(locale, p, selected),
             tr!(locale, "confirm"),
             tr!(locale, "cancel")
         )?;
         loop {
             if signals.pending().next().is_some() {
-                return Ok(false);
+                return Ok(None);
             }
             let typed = |limit: u16| -> io::Result<Vec<u8>> {
                 let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
@@ -291,10 +299,18 @@ pub(super) fn confirm(locale: &Locale, text: &str) -> Result<bool, Failure> {
             let keys = typed(100)?;
             for (at, key) in keys.iter().enumerate() {
                 match key {
-                    3 | 4 => return Ok(false),
-                    b'\r' | b'\n' => return Ok(true),
+                    3 | 4 => return Ok(None),
+                    b'\r' | b'\n' => return Ok(Some(selected)),
+                    b'1' | b'2' if p.session_choices.len() > 1 => {
+                        selected = usize::from(key - b'1');
+                        writeln!(
+                            io::stdout(),
+                            "{}\r",
+                            super::observation::choices(locale, p, selected)
+                        )?;
+                    }
                     // An arrow begins like Esc, and its rest can come later.
-                    27 if at + 1 == keys.len() && typed(50)?.is_empty() => return Ok(false),
+                    27 if at + 1 == keys.len() && typed(50)?.is_empty() => return Ok(None),
                     27 => break,
                     _ => {}
                 }
@@ -525,7 +541,7 @@ impl Screen {
             if matches!(self.ui.page, Page::Cancel)
                 || self.ui.cleanup
                 || self.ui.takeover.is_some()
-                || matches!(self.ui.page, Page::Retry(_)) && key == b'R'
+                || matches!(self.ui.page, Page::Retry(..)) && key == b'R'
             {
                 break;
             }
@@ -583,7 +599,7 @@ enum Page {
         revision: usize,
         back: Box<Page>,
     },
-    Retry(Box<RetryProposal>),
+    Retry(Box<RetryProposal>, usize),
 }
 
 impl Page {
@@ -664,7 +680,8 @@ struct Browser {
 
 impl Browser {
     fn confirming(&self) -> bool {
-        matches!(self.page, Page::Stop | Page::Switch(..)) || self.resume_cursor().is_some()
+        matches!(self.page, Page::Stop | Page::Switch(..) | Page::Retry(..))
+            || self.resume_cursor().is_some()
     }
 
     fn resume_cursor(&self) -> Option<usize> {
@@ -1001,19 +1018,29 @@ impl Browser {
                     },
                     0,
                 ) {
-                    Ok(Reply::Retry(p)) => self.page = Page::Retry(p),
+                    Ok(Reply::Retry(p)) => {
+                        self.reviewed = 0;
+                        self.page = Page::Retry(p, 0);
+                    }
                     Ok(Reply::Question(q)) => {
                         self.page = Page::Question(Some(q.request.request_id))
                     }
                     other => self.result(other),
                 }
             }
-            b'\r' | b'\n' if let Page::Retry(p) = &self.page => {
+            b'1' | b'2' if let Page::Retry(p, selected) = &mut self.page => {
+                if p.session_choices.len() > 1 {
+                    *selected = usize::from(key - b'1');
+                }
+            }
+            b'\r' | b'\n' if let Page::Retry(p, selected) = &self.page => {
                 if self.role == Mode::Watch {
-                    self.takeover = Some(Takeover::Retry(super::observation::confirm_args(p, id)));
+                    self.takeover = Some(Takeover::Retry(super::observation::confirm_args(
+                        p, id, *selected,
+                    )));
                     self.back();
                 } else {
-                    let cmd = p.confirm();
+                    let cmd = p.confirm(*selected);
                     self.back();
                     self.result(apply(cmd, 0));
                 }

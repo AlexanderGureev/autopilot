@@ -148,6 +148,27 @@ fn respond(s: &mut Session, id: &str, outcome: Outcome) -> Result<Event, Message
     Ok(event)
 }
 
+fn refused_turn(s: &mut Session, id: &str) -> Result<(), Message> {
+    let a = action(s, id)?;
+    let event = Event::Finished {
+        attempt_id: a.attempt_id.clone(),
+        outcome: Outcome::Failed {
+            message: "private failure".into(),
+        },
+        diagnostics: Diagnostics {
+            session: Some(
+                a.session
+                    .clone()
+                    .unwrap_or_else(|| format!("session-{}", a.attempt_id)),
+            ),
+            stderr: "private stderr".into(),
+            directory: Some("private directory".into()),
+            ..super::answers::diagnostics(0, 1, "private stdout".into())
+        },
+    };
+    send(s, event)
+}
+
 pub(super) fn finished(a: &Action, outcome: Outcome) -> Event {
     let mut diagnostics = super::stopped();
 
@@ -1139,9 +1160,9 @@ pub(super) fn reviews(seed: u64) -> Result<Session, Message> {
             send(&mut s, event)?;
             require!(s.state.retries()[AUTHOR] == 1);
         } else {
-            respond(&mut s, AUTHOR, super::queue::failed())?;
+            refused_turn(&mut s, AUTHOR)?;
             let retry = s.retry_proposal("simulation", AUTHOR)?;
-            send(&mut s, retry.event())?;
+            send(&mut s, retry.event(0))?;
         }
         let next = action(&s, AUTHOR)?;
         require!(
@@ -1329,13 +1350,31 @@ pub(super) fn blocked() -> Result<Session, Message> {
     decide(&mut s, "left", Answer::Text("2. plain".into()))?;
     resume(&mut s)?;
     let attempt_id = action(&s, "left")?.attempt_id.clone();
+    let lost = Outcome::Lost {
+        message: "session lost".into(),
+    };
+    let mut effect = s.clone();
+    send(
+        &mut effect,
+        Event::Finished {
+            attempt_id: attempt_id.clone(),
+            outcome: lost.clone(),
+            diagnostics: Diagnostics {
+                irreversible_effect: true,
+                ..super::stopped()
+            },
+        },
+    )?;
+    require!(
+        effect.state.attempts()["left"] == 3
+            && matches!(effect.state.status("left"), Some(Status::Failed { .. }))
+            && effect.retry_proposal("simulation", "left").is_err()
+    );
     send(
         &mut s,
         Event::Finished {
             attempt_id,
-            outcome: Outcome::Lost {
-                message: "session lost".into(),
-            },
+            outcome: lost,
             diagnostics: Diagnostics {
                 stderr: "hidden-recovery".into(),
                 ..super::stopped()
@@ -1627,6 +1666,7 @@ fn recovery(seed: u64) -> Result<Session, Message> {
     reservation(None, false)?;
     reservation(None, true)?;
     if seed == 42 {
+        new_before_start()?;
         delayed_retry()?;
     }
     changed_path()?;
@@ -1797,7 +1837,105 @@ fn recovery(seed: u64) -> Result<Session, Message> {
     Ok(s)
 }
 
+fn new_before_start() -> Result<(), Message> {
+    let mut s = Session::new(plan(2, 1)?);
+    send(
+        &mut s,
+        Event::Begin {
+            run_id: "simulation".into(),
+        },
+    )?;
+    finish(&mut s, "right", json!({"notes":"accepted"}))?;
+    respond(
+        &mut s,
+        "left",
+        Outcome::Blocked {
+            message: "which style?".into(),
+        },
+    )?;
+    decide(&mut s, "left", Answer::Text("plain".into()))?;
+    resume(&mut s)?;
+    let original = action(&s, "left")?.clone();
+    refused_turn(&mut s, "left")?;
+    restart(&mut s)?;
+    let proposal = s.retry_proposal("simulation", "left")?;
+    require!(proposal.session_choices.len() == 2);
+    send(&mut s, proposal.event(1))?;
+    for n in [3, 4] {
+        restart(&mut s)?;
+        let retry = action(&s, "left")?;
+        let transcript = json!(retry.recovery).to_string();
+        require!(
+            retry.session.is_none()
+                && retry.turn == original.turn
+                && retry.attempt_id == format!("1:left:{n}")
+                && transcript.contains("plain")
+                && !transcript.contains("private")
+                && !transcript.contains("accepted")
+                && s.state.attempts()["right"] == 1
+        );
+        respond(&mut s, "left", temporary())?;
+    }
+    restart(&mut s)?;
+    let again = s.retry_proposal("simulation", "left")?;
+    require!(again.session_choices.len() == 2 && s.state.retries()["left"] == 1);
+    send(&mut s, again.event(0))?;
+    require!(action(&s, "left")?.session == original.session && original.session.is_some());
+    s.replay()
+}
+
+fn retry_repair() -> Result<(), Message> {
+    let mut s = submission(2, 1)?;
+    let first = action(&s, "facts")?.inputs["subject"].clone();
+    finish(&mut s, "facts", json!({"accepted":false}))?;
+    refused_turn(&mut s, "review")?;
+    restart(&mut s)?;
+    let reviewer = s.retry_proposal("simulation", "review")?;
+    require!(reviewer.session_choices.len() == 2);
+    send(&mut s, reviewer.event(0))?;
+    require!(
+        action(&s, "review")?.session.as_deref() == Some("session-1:review:1")
+            && s.state.attempts()["facts"] == 1
+    );
+    finish(&mut s, "review", json!({"accepted":true}))?;
+    let repair = action(&s, AUTHOR)?.clone();
+    refused_turn(&mut s, AUTHOR)?;
+    restart(&mut s)?;
+    let author = s.retry_proposal("simulation", AUTHOR)?;
+    require!(author.session_choices.len() == 2);
+    send(&mut s, author.event(1))?;
+    let next = action(&s, AUTHOR)?;
+    require!(
+        next.turn == repair.turn
+            && matches!(&next.turn, Turn::Repair {repair, ..} if repair[0].node_id == "facts")
+            && next.session.is_none()
+            && next.inputs == repair.inputs
+            && next.work == repair.work
+            && !json!(next.recovery).to_string().contains("private")
+            && s.state.author_repairs(AUTHOR) == 1
+            && s.state.attempts()["review"] == 2
+    );
+    finish(&mut s, AUTHOR, json!({"draft":"article.txt"}))?;
+    for id in ["review", "facts"] {
+        require!(
+            action(&s, id)?.inputs["subject"].version > first.version
+                && action(&s, id)?.session.is_none()
+        );
+        finish(&mut s, id, json!({"accepted":true}))?;
+    }
+    require!(
+        s.state
+            .requests()
+            .values()
+            .any(|q| q.inputs["subject"].version > first.version)
+    );
+    s.replay()
+}
+
 pub(super) fn interruptions(seed: u64) -> Result<Session, Message> {
+    if seed == 42 {
+        retry_repair()?;
+    }
     let mut s = start_submission(recheck_plan(RECHECK, "", 0)?)?;
     finish(&mut s, "facts", json!({"accepted":false}))?;
     let interruption = match seed % 4 {
@@ -1826,7 +1964,7 @@ pub(super) fn interruptions(seed: u64) -> Result<Session, Message> {
         let mut branch = s.clone();
         let previous = branch.state.latest("review").unwrap().clone();
         let proposal = branch.retry_proposal("simulation", "review")?;
-        send(&mut branch, proposal.event())?;
+        send(&mut branch, proposal.event(0))?;
         require!(
             action(&branch, "review")?.inputs == previous.inputs
                 && branch.state.attempts()["facts"] == 1
@@ -2512,7 +2650,7 @@ fn switched_failures(mut s: Session, catalog: &Catalog) -> Result<(), Message> {
             .iter()
             .any(|v| v["nodeId"] == "J1/ask" && v["active"] == true)
     );
-    require!(send(&mut s, stale.event()).is_err());
+    require!(send(&mut s, stale.event(0)).is_err());
     restart(&mut s)?;
     super::queue::change(
         &mut s,
@@ -2527,7 +2665,7 @@ fn switched_failures(mut s: Session, catalog: &Catalog) -> Result<(), Message> {
     for id in ["J1/left", "J1/right"] {
         let p = s.retry_proposal("simulation", id)?;
         require!(p.executor == "codex" && p.next_agent.name == "claude");
-        send(&mut s, p.event())?;
+        send(&mut s, p.event(0))?;
     }
     loop {
         let Some(id) = s.state.running().next().cloned() else {
@@ -2607,8 +2745,9 @@ after=["left","right"]
                     message: format!("private {id}"),
                 },
                 diagnostics: Diagnostics {
-                    exit_code: Some(code),
-                    ..super::stopped()
+                    session: (code == 1).then(|| "original-session".into()),
+                    stderr: "private diagnostic".into(),
+                    ..super::answers::diagnostics(0, code, String::new())
                 },
             },
         )?;
@@ -2683,6 +2822,67 @@ after=["left","right"]
     }
     switched_failures(s.clone(), &catalog)?;
     super::clients::retry_takeover(&s, "J1/right")?;
+    for selected in [0, 1] {
+        let mut branch = s.clone();
+        restart(&mut branch)?;
+        let id = "J1/right";
+        let p = branch.retry_proposal("simulation", id)?;
+        let choices = json!(p.session_choices);
+        require!(
+            choices[0]["mode"] == "continue"
+                && choices[1]["mode"] == "new"
+                && choices[0]["confirmation"] == p.confirmation
+                && choices[1]["confirmation"] != p.confirmation
+                && !json!(p).to_string().contains("original-session")
+        );
+        send(&mut branch, p.event(selected))?;
+        let a = action(&branch, id)?;
+        require!(a.session.as_deref() == (selected == 0).then_some("original-session"));
+        if selected == 0 {
+            respond(
+                &mut branch,
+                id,
+                Outcome::Lost {
+                    message: "gone".into(),
+                },
+            )?;
+            require!(branch.state.attempts()[id] == 2);
+        } else {
+            require!(!json!(a.recovery).to_string().contains("private"));
+            let mut later = branch.clone();
+            respond(
+                &mut later,
+                id,
+                Outcome::Blocked {
+                    message: "choice?".into(),
+                },
+            )?;
+            decide(&mut later, id, Answer::Text("current answer".into()))?;
+            send(&mut later, Event::Wake)?;
+            restart(&mut later)?;
+            respond(
+                &mut later,
+                id,
+                Outcome::Lost {
+                    message: "gone".into(),
+                },
+            )?;
+            let recovery = json!(action(&later, id)?.recovery).to_string();
+            require!(recovery.contains("current answer") && !recovery.contains("private"));
+            respond(&mut branch, id, super::queue::failed())?;
+        }
+        restart(&mut branch)?;
+        let next = branch.retry_proposal("simulation", id)?;
+        require!(
+            next.session_choices.len() == 1 && json!(next.session_choices)[0]["mode"] == "new"
+        );
+        send(&mut branch, next.event(0))?;
+        require!(action(&branch, id)?.session.is_none());
+        refused_turn(&mut branch, id)?;
+        let next = branch.retry_proposal("simulation", id)?;
+        send(&mut branch, next.event(0))?;
+        require!(action(&branch, id)?.session.as_deref() == Some("session-J1:J1/right:3"));
+    }
     let stale = s.retry_proposal("simulation", "J1/right")?;
     respond(
         &mut s,
@@ -2694,10 +2894,10 @@ after=["left","right"]
     let questions = s.state.requests().clone();
     let summary = s.summary("simulation", false, s.time());
     require!(summary.advice.next_read.unwrap()[0] == "show");
-    require!(send(&mut s, stale.event()).is_err());
+    require!(send(&mut s, stale.event(0)).is_err());
     require!(s.retry_proposal("simulation", "right").is_err());
     let retry = s.retry_proposal("simulation", "J1/right")?;
-    send(&mut s, retry.event())?;
+    send(&mut s, retry.event(0))?;
     let active = action(&s, "J1/right")?;
     require!(
         active.attempt_id == "J1:J1/right:2"
@@ -4233,6 +4433,23 @@ fn delayed_retry() -> Result<(), Message> {
     let attempt = invalid.attempt("1:a:1")?;
     let evidence = json!(invalid.inspect_attempt(&attempt, "simulation", true, 400));
     require!(evidence["recordedAt"] == 100 && evidence["decision"]["status"] == "waiting");
+    let mut damaged = invalid.clone();
+    apply(
+        &mut damaged,
+        500,
+        Event::Reconciled {
+            attempt_id: attempt.action.attempt_id.clone(),
+            outcome: attempt.result.unwrap().outcome.clone(),
+            diagnostics: Diagnostics {
+                pipe_errors: vec!["pipe".into()],
+                ..super::stopped()
+            },
+        },
+    )?;
+    restart(&mut damaged)?;
+    let p = damaged.retry_proposal("simulation", "a")?;
+    let info = json!(damaged.inspect_attempt(&damaged.attempt("1:a:1")?, "simulation", false, 500));
+    require!(info["session"]["status"] == "unknown" && p.session_choices.len() == 1);
     apply(&mut invalid, 2100, Event::Wake)?;
     require!(invalid.state.attempts()["a"] == 2);
     let mut s = start("")?;
@@ -4383,7 +4600,7 @@ fn delayed_retry() -> Result<(), Message> {
     let mut manual = s.clone();
     respond(&mut manual, "a", super::queue::failed())?;
     let retry = manual.retry_proposal("simulation", "a")?;
-    send(&mut manual, retry.event())?;
+    send(&mut manual, retry.event(0))?;
     let failure = transient(&manual)?;
     send(&mut manual, failure)?;
     check_turn(&manual, "a", 4, &[1, 2, 3, 4], 2)?;
@@ -4434,7 +4651,7 @@ fn reservation(interrupt: Option<Event>, automatic: bool) -> Result<(), Message>
             },
         )?;
         db = Memory::snapshot(&s);
-        s.retry_proposal(run, "left")?.event()
+        s.retry_proposal(run, "left")?.event(0)
     };
     let cursor = s.history.len();
     db.reject = true;
@@ -4807,6 +5024,11 @@ fn withdrawn_session(late: bool) -> Result<(), Message> {
     )?;
     require!(
         matches!(s.state.status("right"),Some(crate::app::Status::Failed{reason}) if reason.english().contains("reused a session"))
+    );
+    let reused = &s.step("right").attempts[0];
+    require!(
+        json!(s.inspect_attempt(reused, "simulation", false, s.time()))["session"]["status"]
+            == "unknown"
     );
     s.replay()
 }

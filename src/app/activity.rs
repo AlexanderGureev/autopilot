@@ -357,13 +357,16 @@ impl Attempt<'_> {
 
     pub fn agent_message(&self) -> Option<&str> {
         let result = self.result?;
-        if !matches!(self.source, Source::Agent { .. }) || result.diagnostics.session.is_none() {
+        if !matches!(self.source, Source::Agent { .. }) || result.session.is_none() {
             return None;
         }
         match result.outcome {
-            Outcome::Completed { message, .. }
-            | Outcome::Blocked { message }
-            | Outcome::Failed { message } => Some(message),
+            Outcome::Completed { message, .. } | Outcome::Blocked { message } => Some(message),
+            Outcome::Failed { message }
+                if result.diagnostics.agent_fact == Some(super::AgentFact::ReportedFailure) =>
+            {
+                Some(message)
+            }
             _ => None,
         }
     }
@@ -799,6 +802,11 @@ impl<'a> Attempt<'a> {
                 ("unstarted", msg!("Could not start"), told(message))
             }
             Outcome::Lost { message } => ("lost", msg!("The session is lost"), told(message)),
+            Outcome::Failed { message } if self.agent_message().is_some() => (
+                "failed",
+                msg!("The agent reported a failure"),
+                told(message),
+            ),
             Outcome::Failed { message } => ("failed", msg!("Executor error"), told(message)),
             Outcome::Fact {
                 fact: super::Fact::Defect(message),

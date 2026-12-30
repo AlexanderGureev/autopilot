@@ -151,7 +151,7 @@ pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), Message> {
         ..Client::new(&db, &build, &s.plan)
     };
     let proposal = s.retry_proposal(ID, step)?;
-    let reply = client.change(None, proposal.confirm())?;
+    let reply = client.change(None, proposal.confirm(1))?;
     let restored = client.read(ID)?;
     let consent = &restored.history[proposal.cursor];
     if consent.notifications.len() != 1
@@ -177,6 +177,8 @@ pub(super) fn retry_takeover(s: &Session, step: &str) -> Result<(), Message> {
         || attempts[1].site.is_some()
         || attempts[2].site.is_none()
         || attempts[2].action.retry.is_some()
+        || attempts[2].action.session.is_some()
+        || attempts[2].action.recovery.is_empty()
     {
         return Err("takeover failed to reissue T2 as T3".into());
     }

@@ -123,6 +123,7 @@ fn agent(s: &Session, id: &str) -> serde_json::Value {
 }
 
 pub(in crate::simulation) fn operator() -> Result<Session, Message> {
+    switched_retry()?;
     let other = "version=1\n[[nodes]]\nid='other'\nuses='other@1'";
     let catalog = Catalog::read(
         PROJECT,
@@ -249,6 +250,76 @@ pub(in crate::simulation) fn operator() -> Result<Session, Message> {
     super::operator()
 }
 
+fn switched_retry() -> Result<(), Message> {
+    let mut s = one("retry={limit=0}", "'unstarted'")?;
+    admit(&mut s)?;
+    super::refused_turn(&mut s, "go")?;
+    let original = s.retry_proposal("simulation", "go")?;
+    record(&mut s, original.event(0))?;
+    record(&mut s, Event::Wake)?;
+    restart(&mut s)?;
+    let mut compatible = s.clone();
+    switch(&mut compatible, Some(PROJECT), effort(step("go")))?;
+    record(&mut compatible, Event::Wake)?;
+    let replacement = action(&compatible, "go")?;
+    require!(
+        replacement.attempt_id == "1:go:3"
+            && replacement.session.as_deref() == Some("session-1:go:1")
+            && replacement.retry.is_none()
+    );
+    admit(&mut compatible)?;
+    let active = switch(&mut compatible, Some(PROJECT), from("agy", "claude"))?;
+    require!(
+        active["steps"][0]["active"] == true
+            && active["steps"][0].get("continuationRevoked").is_none()
+    );
+    respond(
+        &mut compatible,
+        "go",
+        Outcome::Lost {
+            message: "gone".into(),
+        },
+    )?;
+    require!(
+        compatible.state.attempts()["go"] == 3
+            && matches!(compatible.state.status("go"), Some(Status::Failed { .. }))
+    );
+    restart(&mut compatible)?;
+
+    let decision = switch(&mut s, Some(PROJECT), from("agy", "claude"))?;
+    let next = json!(["retry", "go", "--run", "simulation", "--json"]);
+    require!(
+        decision["steps"][0]["continuationRevoked"] == true
+            && decision["steps"][0]["nextStep"] == next
+            && decision["nextStep"] == next
+    );
+    restart(&mut s)?;
+    let closed = json!(s.inspect_attempt(&s.attempt("1:go:2")?, "simulation", false, s.time()));
+    let step = json!(s.inspect("go", "simulation", false)?);
+    let summary = json!(s.summary("simulation", false, s.time()));
+    require!(
+        closed["stopReason"] == "switch"
+            && closed["programStart"] == "notStarted"
+            && summary["attention"][0]["attemptId"] == "1:go:1"
+            && step["nextRead"] == next
+    );
+    let p = s.retry_proposal("simulation", "go")?;
+    require!(
+        p.attempt_id == "1:go:1"
+            && p.next_read.contains(&p.attempt_id)
+            && p.session_choices.len() == 1
+            && p.confirmation != original.session_choices[1].confirmation
+    );
+    send(&mut s, p.event(0))?;
+    let retried = action(&s, "go")?;
+    require!(
+        retried.session.is_none()
+            && retried.assignment.provider() == Some("claude")
+            && json!(retried.retry)["attemptId"] == "1:go:1"
+    );
+    s.replay()
+}
+
 fn dynamic() -> Result<(), Message> {
     let project = super::EARLY_PROJECT.replace(
         "[operations.\"publish@1\"]\nkind = \"external\"\nargv = [\"/usr/bin/perl\", \"approval.pl\"]",
@@ -305,7 +376,7 @@ fn dynamic() -> Result<(), Message> {
     respond(&mut s, "J1/E/0", queue::failed())?;
     finish(&mut s, "J1/E/1", json!({"out":"second"}))?;
     let p = s.retry_proposal("simulation", "J1/E/0")?;
-    send(&mut s, p.event())?;
+    send(&mut s, p.event(0))?;
     require!(action(&s, "J1/E/0")?.assignment.provider() == Some("claude"));
     finish(&mut s, "J1/E/0", json!({"out":"first"}))?;
     finish(&mut s, "J1/F", json!({}))?;

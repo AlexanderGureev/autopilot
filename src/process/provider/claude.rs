@@ -134,9 +134,11 @@ impl Adapter for Claude {
         let mut result = Value::Null;
         let mut lost = false;
         let mut active = false;
+        let mut consistent = true;
         let mut session = expected.map(str::to_owned);
         events(stdout, |event| {
             let kind = event["type"].as_str();
+            consistent &= kind.is_some() && result.is_null() && !lost;
             eligible &= !super::denied(&event) && kind.is_some() && result.is_null();
             // Nested tool activity can have its own session. Its result
             // never supplies the response for this assignment.
@@ -145,12 +147,7 @@ impl Adapter for Claude {
                 return Ok(());
             }
             if let Some(id) = event.get("session_id") {
-                let id = id
-                    .as_str()
-                    .ok_or("missing or invalid provider session ID")?;
-                if session.as_deref().is_some_and(|s| s != id) {
-                    return Err("different provider session".into());
-                }
+                let id = super::session_id(id, session.as_deref())?;
                 session.get_or_insert_with(|| id.to_owned());
             }
 
@@ -174,28 +171,33 @@ impl Adapter for Claude {
         })?;
 
         if lost {
-            if active || !result.is_null() {
+            if active || !consistent || !result.is_null() {
                 return Err("inconsistent provider session loss".into());
             }
             return Ok(Reply::Lost);
         }
         if exit_code != 0 || result["is_error"] == true {
             let message = claude_error(&result, exit_code);
-            if eligible
+            if consistent
                 && result["is_error"] == true
                 && result["structured_output"].is_null()
                 && result["subtype"] != "success"
-                && let Some(status @ (429 | 502 | 503 | 504)) = result["api_error_status"].as_u64()
             {
-                let session = session
-                    .map(|s| super::session_id(&Value::String(s), expected).map(str::to_owned))
-                    .transpose()?;
+                // Neither the requested address nor an earlier init proves
+                // that this final refusal belongs to that conversation.
+                let session = result["session_id"].as_str().map(str::to_owned);
+                let fact = match result["api_error_status"].as_u64() {
+                    Some(status @ (429 | 502 | 503 | 504)) if eligible => {
+                        Some(super::AgentFact::Transient {
+                            status: status as u16,
+                        })
+                    }
+                    _ => None,
+                };
                 return Ok(Reply::Response {
                     outcome: crate::app::Outcome::Failed { message },
                     session,
-                    fact: Some(super::AgentFact::Transient {
-                        status: status as u16,
-                    }),
+                    fact,
                 });
             }
             return Err(message);
@@ -217,7 +219,9 @@ impl Adapter for Claude {
         if event["error"].is_string() || event["is_error"] == true {
             return;
         }
-        if let Some(id) = event["session_id"].as_str() {
+        if event["parent_tool_use_id"].is_null()
+            && let Some(id) = event["session_id"].as_str()
+        {
             *session = Some(id.into());
         }
 

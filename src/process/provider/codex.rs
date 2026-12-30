@@ -141,15 +141,38 @@ impl Adapter for Codex {
             Text(String),
         }
 
+        #[derive(PartialEq)]
+        enum Turn {
+            Pending,
+            Started,
+            Complete,
+            Failed,
+            Lost,
+        }
+
         let mut id = None;
         let mut answer = Answer::Missing;
-        let mut complete = false;
-        let mut lost = false;
+        let mut turn = Turn::Pending;
         let mut active = false;
         let mut eligible = true;
-        let mut failure = "";
+        let mut error = false;
+        let mut consistent = true;
         events(stdout, |mut event| {
+            if matches!(turn, Turn::Failed | Turn::Lost) {
+                consistent = false;
+                return Ok(());
+            }
             let kind = event["type"].as_str();
+            if kind != Some("thread.started")
+                && let Some(other) = event.get("thread_id")
+            {
+                let current = id
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .or(expected)
+                    .ok_or("different provider session")?;
+                super::session_id(other, Some(current))?;
+            }
             eligible &= kind.is_some() && !super::denied(&event) && !super::denied(&event["item"]);
             if matches!(
                 kind,
@@ -161,14 +184,14 @@ impl Adapter for Codex {
                         | "item.completed"
                 )
             ) {
-                if complete {
+                if turn == Turn::Complete {
                     return Err("unexpected activity after Codex turn.completed".into());
                 }
                 active = true;
             }
 
             match kind {
-                Some("thread.started") if complete => {
+                Some("thread.started") if turn == Turn::Complete => {
                     return Err("thread after Codex turn.completed".into());
                 }
                 Some("thread.started") => {
@@ -177,7 +200,14 @@ impl Adapter for Codex {
                     }
                     id = Some(event["thread_id"].take());
                 }
+                Some("turn.started") => {
+                    if turn != Turn::Pending || id.is_none() {
+                        return Err("ambiguous Codex turn".into());
+                    }
+                    turn = Turn::Started;
+                }
                 Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                    consistent &= turn == Turn::Started && event["item"]["text"].is_string();
                     let item = &mut event["item"];
                     if (item["phase"].is_null() || item["phase"] == "final_answer")
                         && let Value::String(text) = item["text"].take()
@@ -187,52 +217,73 @@ impl Adapter for Codex {
                         answer = Answer::Missing;
                     }
                 }
-                Some("turn.completed") => complete = true,
+                Some("turn.completed") => turn = Turn::Complete,
                 Some("turn.failed" | "error")
-                    if expected.is_some()
-                        && matches!(
-                            event["error"]["code"].as_str(),
-                            Some("session_not_found" | "thread_not_found")
-                        ) =>
+                    if matches!(
+                        event["error"]["code"].as_str(),
+                        Some("session_not_found" | "thread_not_found")
+                    ) =>
                 {
-                    if event
-                        .get("thread_id")
-                        .is_some_and(|id| id.as_str() != expected)
-                    {
+                    if expected.is_none() {
                         return Err("different provider session".into());
                     }
-                    lost = true;
+                    turn = Turn::Lost;
                 }
-                Some("error") if !complete && id.is_some() && reconnect(&event).is_some() => {
-                    // An earlier answer cannot confirm recovery. Until a new
-                    // one arrives, neither restore the session nor retry it.
+                Some("error")
+                    if turn != Turn::Complete && id.is_some() && reconnect(&event).is_some() =>
+                {
+                    // Only a later answer can settle a recovered success.
                     active = true;
                     answer = Answer::Interrupted;
                 }
-                Some("error") => return Err("Codex failed: error".into()),
-                Some("turn.failed") => {
-                    if exit_code == 0 {
-                        return Err("Codex failed: turn.failed".into());
-                    }
-                    failure = " · turn.failed";
+                Some("error") => {
+                    // Intermediate errors cannot settle a turn. Keep reading
+                    // for an explicit failure and any contradictory evidence.
+                    error = true;
+                    active = true;
                 }
-                _ => {}
+                Some("turn.failed") => {
+                    consistent &= turn == Turn::Started;
+                    turn = Turn::Failed;
+                }
+                Some("item.started" | "item.updated" | "item.completed") => {
+                    consistent &= turn == Turn::Started && event["item"]["type"].is_string();
+                }
+                _ => consistent = false,
             }
             Ok(())
         })?;
 
-        if lost {
+        if turn == Turn::Lost {
             // Restoring a session repeats the request. A turn already in
             // progress is incompatible with a refusal before execution.
-            if active || id.as_ref().is_some_and(|v| v.as_str() != expected) {
+            if active || !consistent || id.as_ref().is_some_and(|v| v.as_str() != expected) {
                 return Err("inconsistent provider session loss".into());
             }
             return Ok(Reply::Lost);
         }
-        if exit_code != 0 {
-            return Err(format!("Codex CLI exited with code {exit_code}{failure}"));
+        if turn == Turn::Failed {
+            if exit_code == 0 {
+                return Err("Codex failed: turn.failed".into());
+            }
+            let message = format!("Codex CLI exited with code {exit_code} · turn.failed");
+            if consistent {
+                let session = super::session_id(&id.unwrap_or_default(), expected)?.to_owned();
+                return Ok(Reply::Response {
+                    session: Some(session),
+                    outcome: crate::app::Outcome::Failed { message },
+                    fact: None,
+                });
+            }
+            return Err(message);
         }
-        if !complete {
+        if error {
+            return Err("Codex failed: error".into());
+        }
+        if exit_code != 0 {
+            return Err(format!("Codex CLI exited with code {exit_code}"));
+        }
+        if turn != Turn::Complete {
             return Err("missing Codex turn.completed".into());
         }
 

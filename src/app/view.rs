@@ -485,6 +485,17 @@ pub(crate) struct InboxItem {
     pub replacement: Option<Replacement>,
 }
 
+impl super::Diagnostics {
+    pub(super) fn agent_failure(&self) -> Message {
+        match self.agent_fact {
+            Some(super::AgentFact::ReportedFailure) => msg!("The agent reported a failure"),
+            Some(super::AgentFact::Transient { status }) => format!("HTTP {status}").into(),
+            Some(super::AgentFact::InvalidResponse) => msg!("The agent outputs failed the check"),
+            _ => msg!("Agent call error"),
+        }
+    }
+}
+
 impl Progress {
     fn new(kind: Kind, reason: impl Into<Message>) -> Self {
         let reason = reason.into();
@@ -897,6 +908,15 @@ impl Session {
                     .and_then(|a| self.state.retry_block(a)) =>
                 {
                     block.clone()
+                }
+                Some((super::Outcome::Failed { .. }, d))
+                    if kind == Failed
+                        && self
+                            .state
+                            .current_attempt(id)
+                            .is_some_and(|a| a.assignment.provider().is_some()) =>
+                {
+                    d.agent_failure()
                 }
                 _ if attempt_id.is_some() && kind == Failed => msg!("The step was not accepted"),
                 _ if kind == Failed => msg!("Input or required output error"),

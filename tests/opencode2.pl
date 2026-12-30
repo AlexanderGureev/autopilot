@@ -119,6 +119,10 @@ die unless $q->{version} == 1 && $q->{workspace} eq getcwd() && index($input,$pa
 my $node = $q->{nodeId};
 $id = "ses_$node";
 mark("$node.calls", encode_json({%$call,task=>$task}));
+if ($mode eq "firstError") {
+    print encode_json({type=>"error",sessionID=>$id,error=>"hidden-first"}),"\n";
+    exit 1;
+}
 sleep 300 if $mode eq "hangRun" || $mode eq "stubborn";
 $id = "ses_other" if $mode eq "changed";
 my $message = "old";
